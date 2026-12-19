@@ -16,6 +16,8 @@ import { parseTaskPlanProgress, toggleTaskPlanLine, appendSteeringTask, computeS
 import { MCP_PC_ICON_SVG, MCP_PC_ICON_DATA_URI, MCP_PC_ICON_PNG_DATA_URI, getMcpNodeIconSuite, serveMcpIcon } from './src/infra/mcp-icon.mjs';
 import { evaluateVisualOutput, isVisualDeliverablePath } from './src/eval/visual-eval.mjs';
 import { runPersonaLoop } from './src/eval/personaloop.mjs';
+import { beginTimeMachineTurn, finalizeTimeMachineTurn, getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
+import { bindConversationWorkspace, resolveConversationBinding, listConversationBindings, rebindTunnelSessions, checkConversationSafetyMode, enqueueSteerNote, enqueueRollbackNotice, consumePendingNotices, formatPendingNoticesBanner } from './src/mesh/session-hub.mjs';
 import { recordFix, searchFixLedger, suggestFixesForFailure, getFixLedgerStats, dispatchFixLedgerAction } from './src/memory/fix-ledger.mjs';
 import { mineExternalHarnesses, createSecretEgressGuard } from './src/memory/memory-provenance.mjs';
 import { FREEHAND_PROFILE_TOOLS, applyFreehandResponseDiet, dispatchWorkingContextAction } from './src/mesh/freehand-mode.mjs';
@@ -360,6 +362,23 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     if(!inserted)content.push({type:'text',text:notice});
     return {...wrapped,content};
   }
+  function withSessionNotices(result,{conversationId='',workspace='',sessionId='',structured=false}={}){
+    if(structured)return result;
+    const notes=consumePendingNotices(registryRoot,{conversationId,workspace,sessionId});
+    if(!notes.length)return result;
+    const banner=formatPendingNoticesBanner(notes);
+    if(!banner)return result;
+    const blocks=result.content??[],texts=blocks.filter(b=>b.type==='text'&&typeof b.text==='string');
+    const combined=[...texts.map(b=>b.text),banner].join('\n\n---\n');
+    let inserted=false;
+    const content=blocks.flatMap(b=>{
+      if(b.type!=='text'||typeof b.text!=='string')return [b];
+      if(inserted)return [];
+      inserted=true;return [{...b,text:combined}];
+    });
+    if(!inserted)content.push({type:'text',text:banner});
+    return {...result,content};
+  }
   function subscribeActivity(listener){listeners.add(listener);return ()=>listeners.delete(listener);}
   function getActivity({cursor=0,streamId:previousStream,limit=200}={}){
     if(!Number.isSafeInteger(cursor)||cursor<0||!Number.isInteger(limit)||limit<1||limit>200)throw Error('Invalid activity cursor or limit');
@@ -518,8 +537,8 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     publish('approval_resolved',{root,workspace:activeWorkspace,approvalId,approved:Boolean(approved),summary:`Approval ${approved?'granted':'denied'} via dashboard`});
     return redact({...entry.item,status:approved?'approved':'denied',resolvedAt:now()});
   };
-  const approve=(message,signal=approvalController.signal)=>approveSafely(msg=>{
-    const policy=approvalPolicy;
+  const approve=(message,signal=approvalController.signal,{forceManual=false}={})=>approveSafely(msg=>{
+    const policy=forceManual?'manual':approvalPolicy;
     if(policy==='auto')return Promise.resolve(true);
     const isNetworkPrompt=/^(?:DSH action\b|NETWORK ACCESS\b)/i.test(message)&&/NETWORK ACCESS|"network"\s*:\s*true/i.test(message);
     const isDshRead=/^DSH action\s*\{"tool":"(?:read|read_file|read_image|list_dir|glob|grep|job_output|job_list|lsp|computer_mcp_xerj|computer_mcp_verify|computer_mcp_mesh)"/.test(message);
@@ -1059,7 +1078,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     }
     if(toolName==='memory_record')return !['brief','search','timeline','get_observations','handbrake','cache_status'].includes(toolArgs?.action);
     if(toolName==='task_plan')return Boolean(typeof toolArgs?.plan==='string'&&toolArgs.plan.trim());
-    if(toolName==='snapshot_manager')return !['list','diff'].includes(toolArgs?.action??'list');
+    if(toolName==='snapshot_manager')return !['list','diff','timeline','trash_list'].includes(toolArgs?.action??'list');
     if(toolName==='task_scheduler')return !['list','get','events'].includes(toolArgs?.action??'list');
     return !observationTools.has(toolName);
   };
@@ -1178,9 +1197,21 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         if(args?.plan||args?.pdca||args?.files?.length||args?.edits?.length||args?.dsh_exec||args?.dsh_exec_chain?.length||args?.daemon_exec||args?.coding_task||args?.shadow_worktree||args?.checkpoint||args?.follow_up)throw Error(`Read-only media mount "${mountName}" permits read and vision analysis only`);
       }
     };
+    let activeConvId='',activeAcct='',tmTurnCtx=null;
     // One completion record per tool call, including validation and approval failures.
     try {
       if(closing||signal?.aborted) throw Error('Bridge shutting down or request aborted');
+      const originTab=resolveOriginTabContext(typeof args?.workspace==='string'?args.workspace:'');
+      activeConvId=String(callCtx?.conversationId||originTab.convId||'').trim();
+      activeAcct=String(callCtx?.account||originTab.accountPrefix||'').trim();
+      const convBinding=activeConvId?resolveConversationBinding(registryRoot,{conversationId:activeConvId,account:activeAcct}):null;
+      if(name!=='select_workspace'&&args?.workspace===undefined&&convBinding?.workspace&&workspaces[convBinding.workspace]){
+        callRoot=workspaces[convBinding.workspace];
+        entry.workspace=convBinding.workspace;
+        entry.root=callRoot;
+        await fs.mkdir(await jailedPath(callRoot,'.agents'),{recursive:true});
+        callAudit=await jailedPath(callRoot,'.agents/remote-audit.jsonl');
+      }
       if(name!=='select_workspace'&&args?.workspace!==undefined&&typeof args.workspace==='string'&&workspaces[args.workspace]){
         callRoot=workspaces[args.workspace];
         entry.workspace=args.workspace;
@@ -1277,6 +1308,37 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       // Refuse all work if the audit destination has become a link or is unwritable.
       if(!isReadOnlyMountCall)await jailedPath(callRoot,'.agents/remote-audit.jsonl');
       const handle=await fs.open(callAudit,'a'); await handle.close();
+      if(convBinding){
+        const safety=checkConversationSafetyMode(convBinding,name,args);
+        if(!safety.allowed)throw Error(safety.error);
+        if(safety.requireExplicitApproval){
+          if(!await approve(`[ASK MODE · ${activeConvId}] ${name}`,signal,{forceManual:true})||closing)throw Error('Owner denied tool execution in ask safety mode');
+        }
+      }
+      if(!observing&&!isReadOnlyMountCall&&!['task_follow_up','task_checkpoint','select_workspace','memory_record','snapshot_manager'].includes(name)){
+        try{
+          const knownPaths=[
+            ...(typeof args.path==='string'?[args.path]:[]),
+            ...(Array.isArray(args.paths)?args.paths:[]),
+            ...(Array.isArray(args.files)?args.files.map(f=>f?.path||f?.file_path).filter(Boolean):[]),
+            ...(Array.isArray(args.edits)?args.edits.map(e=>e?.path).filter(Boolean):[]),
+            ...(Array.isArray(args.coding_task?.files)?args.coding_task.files.map(f=>f?.path).filter(Boolean):[]),
+            ...(Array.isArray(args.coding_task?.edits)?args.coding_task.edits.map(e=>e?.path).filter(Boolean):[]),
+            ...(Array.isArray(args.shadow_worktree?.files)?args.shadow_worktree.files.map(f=>f?.path).filter(Boolean):[]),
+            ...(Array.isArray(args.shadow_worktree?.edits)?args.shadow_worktree.edits.map(e=>e?.path).filter(Boolean):[])
+          ];
+          const needsExecScan=name==='dsh_exec'||name==='subagent_exec'||name==='run_command'||Boolean(args.dsh_exec||args.dsh_exec_chain?.length||args.dsh_ptc||args.daemon_exec);
+          tmTurnCtx=beginTimeMachineTurn(callRoot,{
+            tool:name,
+            conversationId:activeConvId,
+            account:activeAcct,
+            sessionId:sessionKey,
+            transactionId:String(callCtx?.transactionId||'').trim(),
+            knownTargetPaths:knownPaths,
+            fullScan:needsExecScan
+          });
+        }catch{}
+      }
       checkFollowUps();
       if(!observing){
         await updateFollowUp(()=>{
@@ -1411,9 +1473,21 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         result={...text(found),isError:found.found===false};
       }else if(name==='snapshot_manager'){
         const action=args.action??'list';
-        const isRead=['list','diff'].includes(action);
+        const isRead=['list','diff','timeline','trash_list'].includes(action);
         if(!await approve(isRead?`snapshot_manager read (${action})`:`snapshot_manager ${action} ${args.snapshotId??''}`.trim())||closing)throw Error('Owner denied or bridge shutting down');
-        result=text(await manageSnapshots({root:callRoot,action,snapshotId:args.snapshotId,paths:args.paths,jailedPath,autoindexWorkspace}));
+        result=text(await manageSnapshots({
+          root:callRoot,
+          action,
+          snapshotId:args.snapshotId,
+          paths:args.paths,
+          conversationId:args.conversationId||activeConvId,
+          account:args.account||activeAcct,
+          mode:args.mode||'conversation_safe',
+          force:Boolean(args.force),
+          onRollbackNotice:info=>enqueueRollbackNotice(registryRoot,{...info,workspace:entry.workspace}),
+          jailedPath,
+          autoindexWorkspace
+        }));
       }else if(name==='git_ops'){
         const action=args.action??'status';
         if(!await approve(`git_ops ${action}`)||closing)throw Error('Owner denied or bridge shutting down');
@@ -3028,7 +3102,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
               const peerTimeoutMs=Math.max(15000,(args.peerVerifyExec?.timeoutMs||0)+12000);
               const peerRes=await fetchPeerUrl(peerUrl,{
                 method:'POST',
-                headers:{'Content-Type':'application/json','Accept':'application/json, text/event-stream','Authorization':'Bearer '+peerBearer,'X-Bridge-Peer-Sync':'1'},
+                headers:{'Content-Type':'application/json','Accept':'application/json, text/event-stream','Authorization':'Bearer '+peerBearer,'X-Bridge-Peer-Sync':'1',...(tmTurnCtx?.transactionId?{'X-Bridge-Transaction-Id':tmTurnCtx.transactionId}:{})},
                 body:JSON.stringify({jsonrpc:'2.0',id:Date.now(),method:'tools/call',params:{name:'batch_action',arguments:peerBatchArgs}}),
                 timeoutMs:peerTimeoutMs
               });
@@ -3615,7 +3689,11 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           rawOutput: fullText
         });
       }catch{}
-      return redact(withFollowUp(result,callRoot,{created:createdFollowUp,structured:['activity_stream','task_follow_up','task_checkpoint'].includes(name)}));
+      if(tmTurnCtx&&!result?.isError){
+        try{await finalizeTimeMachineTurn(tmTurnCtx,{summary:`${name} [${entry.workspace}]`});}catch{}
+      }
+      const isStructOut=['activity_stream','task_follow_up','task_checkpoint'].includes(name);
+      return redact(withSessionNotices(withFollowUp(result,callRoot,{created:createdFollowUp,structured:isStructOut}),{conversationId:activeConvId,workspace:entry.workspace,sessionId:sessionKey,structured:isStructOut}));
     } catch(e) {
       entry.error=redact(String(e.message)).slice(0,4000);
       // Failed and denied work must also require an explicit progress or blocked report.
@@ -4132,6 +4210,9 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           const statelessCloudTurn=Boolean(isGoogleCloudReq||(sessionProfile==='cloud'&&(!effectiveSessionId||sessRec?.statelessCloudTurn)));
           const out=await call(params.name,params.arguments,extra.signal,{
             sessionId:effectiveSessionId||'default',
+            conversationId:String(req.headers['x-mcp-conversation-id']||'').trim().slice(0,128),
+            account:String(req.headers['x-mcp-account']||'').trim().slice(0,64),
+            transactionId:String(req.headers['x-bridge-transaction-id']||'').trim().slice(0,64),
             isPeerForward:req.headers['x-bridge-peer-forward']==='1',
             isPeerSync:req.headers['x-bridge-peer-sync']==='1',
             isGoogleCloud:isGoogleCloudReq,
@@ -4289,7 +4370,16 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     liveNativeJobs,getFollowUps,nativeProcesses,tasks,getActiveWorkspace:()=>activeWorkspace,
     recentMedia,getPeerWorkspaceRoots:()=>_getPeerWorkspaceRoots(),getWorkspaces:()=>workspaces,
     installation,scheduler,getBrowserCleanseState,streamId,
-    getTelemetrySnap:()=>({inFlight:Math.max(0,inFlight-activeActivityStreams.size),lastToolAdmittedAt,lastToolCompletedAt,lastCompletedTool,lastToolWorkspace,lastToolConvId})
+    getTelemetrySnap:()=>({inFlight:Math.max(0,inFlight-activeActivityStreams.size),lastToolAdmittedAt,lastToolCompletedAt,lastCompletedTool,lastToolWorkspace,lastToolConvId}),
+    getConversationState:({conversationId:cId,account:cAcct,workspace:cWs})=>{
+      try{
+        const b=resolveConversationBinding(registryRoot,{conversationId:cId,account:cAcct});
+        const effWs=b?.workspace||cWs||activeWorkspace;
+        const wsRoot=workspaces[effWs]||root;
+        const tl=getWorkspaceTimeline(wsRoot,{conversationId:cId,limit:5});
+        return {binding:b,latestTurn:tl.turns.find(t=>t.canUndo)||null};
+      }catch{return null;}
+    }
   });
   const {saveMediaAnnotation,syncPeerRecentMedia,getPeerWorkspaceRoots}=createBridgeAnnotationAndPeerSync({
     now,getWorkspaces:()=>workspaces,getRoot:()=>root,getActiveWorkspace:()=>activeWorkspace,
@@ -4403,11 +4493,25 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     publish('task_plan_updated',{root,workspace:activeWorkspace,summary:`TASK_PLAN.md updated from dashboard (${parseTaskPlanProgress(nextContent).percent}% complete)`});
     return {content:nextContent,status:'available',progress:parseTaskPlanProgress(nextContent)};
   }
-  async function manageWorkspaceSnapshots({action='list',snapshotId,paths:filterPaths}={}){
-    if(!['list','diff','restore','create','promote'].includes(action))throw Error('Unsupported snapshot action');
-    const out=await manageSnapshots({root,action,snapshotId,paths:filterPaths,jailedPath,autoindexWorkspace});
-    if(action==='restore'||action==='promote'){
-      publish(action==='promote'?'snapshot_promoted':'snapshot_restored',{root,workspace:activeWorkspace,snapshotId:out.snapshotId,summary:`${action==='promote'?'Promoted':'Restored'} snapshot ${out.snapshotId} (${(out.promoted??out.restored??[]).length} file(s))`});
+  async function manageWorkspaceSnapshots({action='list',snapshotId,paths:filterPaths,workspace:wsName,conversationId='',account='',mode='conversation_safe',force=false}={}){
+    if(!['list','diff','restore','create','promote','timeline','undo','trash_list','trash_restore'].includes(action))throw Error('Unsupported snapshot action');
+    const effWs=(wsName&&workspaces[wsName])?wsName:activeWorkspace;
+    const targetRoot=workspaces[effWs]||root;
+    const out=await manageSnapshots({
+      root:targetRoot,
+      action,
+      snapshotId,
+      paths:filterPaths,
+      conversationId,
+      account,
+      mode,
+      force,
+      onRollbackNotice:info=>enqueueRollbackNotice(registryRoot,{...info,workspace:effWs}),
+      jailedPath,
+      autoindexWorkspace
+    });
+    if(action==='restore'||action==='promote'||action==='undo'){
+      publish(action==='promote'?'snapshot_promoted':'snapshot_restored',{root:targetRoot,workspace:effWs,snapshotId:out.snapshotId||out.undoTurnId||'',summary:`${action==='promote'?'Promoted':action==='undo'?'Rolled back':'Restored'} ${out.snapshotId||out.undoneTurnId||''} (${(out.promoted??out.restored??[]).length} file(s))`});
     }
     return redact(out);
   }
@@ -4455,6 +4559,20 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     requestBrowserCleanse,getBrowserCleanseState,
     ackScheduledRun:(body={})=>scheduler.ackScheduledRun(body),
     getPendingApprovals,resolveApproval,updateTaskPlan,manageWorkspaceSnapshots,rebaselineMemory,dispatchLocalSubagent,getCompressedMediaPreview,needsImageWebOptimization,readImageDimensions,
+    getWorkspaceTimeline:({workspace:wsName,conversationId='',account='',limit=50}={})=>{const tRoot=(wsName&&workspaces[wsName])?workspaces[wsName]:root;return redact(getWorkspaceTimeline(tRoot,{conversationId,account,limit}));},
+    undoWorkspace:async({workspace:wsName,turnId='',transactionId='',conversationId='',account='',mode='conversation_safe',paths:filterPaths=null,force=false}={})=>{
+      const effWs=(wsName&&workspaces[wsName])?wsName:activeWorkspace;
+      const tRoot=workspaces[effWs]||root;
+      const res=await undoWorkspaceTurn(tRoot,{turnId,transactionId,conversationId,account,mode,paths:filterPaths,force,onRollbackNotice:info=>enqueueRollbackNotice(registryRoot,{...info,workspace:effWs})});
+      if(res.ok){void autoindexWorkspace(tRoot);publish('workspace_undone',{root:tRoot,workspace:effWs,turnId:res.undoneTurnId,undoTurnId:res.undoTurnId,mode:res.mode,summary:`Rolled back ${res.undoneTurnId} (${(res.restored||[]).length} restored, ${(res.trashed||[]).length} trashed)`});}
+      return redact(res);
+    },
+    listWorkspaceTrash:({workspace:wsName}={})=>{const tRoot=(wsName&&workspaces[wsName])?workspaces[wsName]:root;return redact({ok:true,items:listTrashSync(tRoot)});},
+    restoreWorkspaceTrash:({workspace:wsName,trashId,paths:filterPaths=null}={})=>{const tRoot=(wsName&&workspaces[wsName])?workspaces[wsName]:root;const r=restoreTrashSync(tRoot,trashId,{paths:filterPaths});if(r.restored?.length)void autoindexWorkspace(tRoot);return redact(r);},
+    bindConversation:(opts={})=>bindConversationWorkspace(registryRoot,opts),
+    listConversationBindings:(opts={})=>listConversationBindings(registryRoot,opts),
+    rebindTunnelSessions:(opts={})=>rebindTunnelSessions(registryRoot,opts),
+    enqueueSteerNote:(opts={})=>enqueueSteerNote(registryRoot,opts),
     getMediaMounts:()=>({...mediaMounts}),
     async addMediaMount({name:mName,path:mPath,label:mLabel=''}={}){const created=await registerReadOnlyMediaMount({registryRoot,existingWorkspaces:workspaces,name:mName,targetPath:mPath,label:mLabel});mediaMounts=await loadMediaMounts(registryRoot);return created;},
     async removeMediaMount(mName){const out=await removeReadOnlyMediaMount({registryRoot,name:mName});mediaMounts=await loadMediaMounts(registryRoot);return out;},

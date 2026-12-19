@@ -8237,6 +8237,7 @@
       if (data?.streamId) lastStreamId = data.streamId;
       applyRecentMediaFromBridge(data?.recentMedia, { fromPoll: true, bridgeData: data });
       lastBridgeState = data;
+      try { syncGlbShadowControlPill(data); } catch {}
       const maxServerSeq = computeMaxBridgeNudgeSeq(data);
       if (lastNudgeId === null) {
         lastNudgeId = maxServerSeq;
@@ -8809,6 +8810,126 @@
       return { ok: true };
     }
     return { ok: false, error: 'unknown_sandbox_rpc_action' };
+  }
+
+  // --- GLB v0.0.2 In-Page Shadow DOM Control Pill (Workspace Bind, Safety Mode, Live Steer & 1-Click Undo) ---
+  let glbPillRefs = null;
+  function getAccountPrefixFromUrl() {
+    const m = String(location.href || '').match(/^https:\/\/gemini\.google\.com(\/u\/\d+)\//i);
+    return m ? m[1] : '/u/0';
+  }
+  function getGuiOriginFromNudge() {
+    try { return new URL(NUDGE_URL).origin; } catch { return 'http://127.0.0.1:8788'; }
+  }
+  function ensureGlbShadowControlPill() {
+    if (glbPillRefs || typeof document === 'undefined' || !document.body || isFixture) return glbPillRefs;
+    const host = document.createElement('div');
+    host.id = 'glb-tm-shadow-host';
+    host.style.cssText = 'position:fixed;right:16px;bottom:14px;z-index:2147483640;contain:layout paint;font-family:system-ui,-apple-system,sans-serif;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = [
+      '<style>',
+      ':host{all:initial;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#ffffff;}',
+      '.wrap{background:#111827;color:#ffffff;border:1px solid #374151;border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,.42);padding:6px 10px;font-size:12px;min-width:210px;max-width:340px;}',
+      '.bar{display:flex;align-items:center;gap:6px;justify-content:space-between;}',
+      '.dot{width:8px;height:8px;border-radius:50%;background:#10b981;flex:none;}',
+      '.lbl{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:155px;color:#ffffff;}',
+      'button{cursor:pointer;border:1px solid #4b5563;border-radius:8px;padding:3px 8px;font-size:11px;font-weight:600;background:#1f2937;color:#ffffff;}',
+      'button:hover{background:#374151;}',
+      'button.undo{background:#991b1b;border-color:#dc2626;color:#ffffff;}',
+      'button.undo:hover{background:#b91c1c;}',
+      'button.primary{background:#0f766e;border-color:#14b8a6;color:#ffffff;}',
+      '.drawer{display:none;margin-top:8px;padding-top:8px;border-top:1px solid #374151;flex-direction:column;gap:6px;}',
+      '.drawer.open{display:flex;}',
+      '.row{display:flex;gap:6px;align-items:center;}',
+      'select,input{background:#ffffff;color:#000000;border:1px solid #9ca3af;border-radius:6px;padding:3px 6px;font-size:11px;flex:1;min-width:0;}',
+      '.msg{font-size:11px;color:#d1fae5;min-height:14px;word-break:break-word;}',
+      '</style>',
+      '<div class="wrap">',
+      '  <div class="bar">',
+      '    <span class="dot" id="dot"></span>',
+      '    <span class="lbl" id="lbl">GLB · mcp · inherit</span>',
+      '    <button class="undo" id="undoBtn" title="Conversation-safe 1-Click Undo (preserves concurrent chats)">Undo</button>',
+      '    <button id="togBtn" title="Toggle Shared Project, Safety Mode & Live Steer">▾</button>',
+      '  </div>',
+      '  <div class="drawer" id="drawer">',
+      '    <div class="row"><select id="wsSel" title="Shared Project Binding (many-to-one)"></select><select id="modeSel" title="Per-Chat Safety Mode"><option value="inherit">inherit</option><option value="read_only">read_only</option><option value="ask">ask</option><option value="paused">paused</option></select><button class="primary" id="bindBtn">Bind</button></div>',
+      '    <div class="row"><input id="steerInp" placeholder="Mid-turn steer note..." maxlength="500"/><select id="scopeSel" style="max-width:86px"><option value="conversation">This Chat</option><option value="workspace">Shared Proj</option></select><button class="primary" id="steerBtn">Steer</button></div>',
+      '    <div class="row"><button id="rebindBtn" title="Rebind session after temporary Quick-Tunnel restart">Rebind Tunnel</button><span class="msg" id="msg"></span></div>',
+      '  </div>',
+      '</div>'
+    ].join('');
+    document.body.appendChild(host);
+    const q = (id) => shadow.getElementById(id);
+    const refs = { host, shadow, dot: q('dot'), lbl: q('lbl'), undoBtn: q('undoBtn'), togBtn: q('togBtn'), drawer: q('drawer'), wsSel: q('wsSel'), modeSel: q('modeSel'), bindBtn: q('bindBtn'), steerInp: q('steerInp'), scopeSel: q('scopeSel'), steerBtn: q('steerBtn'), rebindBtn: q('rebindBtn'), msg: q('msg') };
+    const setMsg = (txt) => { refs.msg.textContent = String(txt || '').slice(0, 110); };
+    const postPill = async (p, body) => {
+      const r = await fetch(getGuiOriginFromNudge() + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return await r.json();
+    };
+    refs.togBtn.addEventListener('click', () => { refs.drawer.classList.toggle('open'); });
+    refs.bindBtn.addEventListener('click', async () => {
+      const convId = getConversationId(location.href);
+      if (!convId || convId === 'root') { setMsg('Open a chat turn first'); return; }
+      try {
+        const out = await postPill('/api/autopilot/bind', { conversationId: convId, account: getAccountPrefixFromUrl(), workspace: refs.wsSel.value, mode: refs.modeSel.value, title: document.title || '' });
+        setMsg(out.ok ? `Bound -> ${out.binding.workspace} (${out.binding.mode})` : (out.error || 'Bind failed'));
+      } catch (e) { setMsg(e.message); }
+    });
+    refs.steerBtn.addEventListener('click', async () => {
+      const text = refs.steerInp.value.trim();
+      if (!text) return;
+      try {
+        const out = await postPill('/api/autopilot/steer', { text, scope: refs.scopeSel.value, conversationId: getConversationId(location.href), account: getAccountPrefixFromUrl(), workspace: refs.wsSel.value });
+        if (out.ok) { refs.steerInp.value = ''; setMsg('Queued for next tool turn'); } else setMsg(out.error || 'Steer failed');
+      } catch (e) { setMsg(e.message); }
+    });
+    refs.undoBtn.addEventListener('click', async () => {
+      const convId = getConversationId(location.href);
+      try {
+        const out = await postPill('/api/autopilot/undo', { conversationId: convId === 'root' ? '' : convId, account: getAccountPrefixFromUrl(), workspace: refs.wsSel.value || '', mode: 'conversation_safe' });
+        setMsg(out.ok ? `Undid ${out.undoneTurnId} (${(out.restored || []).length + (out.trashed || []).length} file(s))` : (out.error || 'Nothing to undo'));
+        refs.drawer.classList.add('open');
+      } catch (e) { setMsg(e.message); }
+    });
+    refs.rebindBtn.addEventListener('click', async () => {
+      try {
+        const out = await postPill('/api/autopilot/rebind', { conversationId: getConversationId(location.href), account: getAccountPrefixFromUrl(), workspace: refs.wsSel.value, mode: refs.modeSel.value });
+        setMsg(out.ok ? `Rebound (${out.reboundCount}) -> ${out.activeOrigin || 'active'}` : (out.error || 'Rebind failed'));
+      } catch (e) { setMsg(e.message); }
+    });
+    glbPillRefs = refs;
+    return refs;
+  }
+
+  function syncGlbShadowControlPill(data) {
+    const refs = ensureGlbShadowControlPill();
+    if (!refs || !data) return;
+    const roots = data.workspaceRoots && typeof data.workspaceRoots === 'object' ? Object.keys(data.workspaceRoots) : [data.activeWorkspace || 'mcp'];
+    const curOpts = Array.from(refs.wsSel.options).map((o) => o.value).join(',');
+    if (curOpts !== roots.join(',')) {
+      const prev = refs.wsSel.value;
+      refs.wsSel.innerHTML = '';
+      for (const k of roots) {
+        const opt = document.createElement('option');
+        opt.value = k;
+        opt.textContent = k;
+        refs.wsSel.appendChild(opt);
+      }
+      if (prev && roots.includes(prev)) refs.wsSel.value = prev;
+    }
+    const b = data.conversationBinding;
+    const effWs = b?.workspace || data.activeWorkspace || 'mcp';
+    const effMode = b?.mode || 'inherit';
+    if (document.activeElement !== refs.host) {
+      if (roots.includes(effWs)) refs.wsSel.value = effWs;
+      refs.modeSel.value = effMode;
+    }
+    refs.lbl.textContent = `GLB · ${effWs} · ${effMode}`;
+    refs.dot.style.background = effMode === 'paused' ? '#f59e0b' : (effMode === 'read_only' ? '#38bdf8' : '#10b981');
+    if (data.latestUndoableTurn?.turnId) {
+      refs.undoBtn.title = `Undo ${data.latestUndoableTurn.turnId}: ${data.latestUndoableTurn.summary || ''}`;
+    }
   }
 
 })();

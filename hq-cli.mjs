@@ -21,6 +21,8 @@ import {
   redactSecretsString,
   redactSecretsValue
 } from './src/mesh/hq-controller.mjs';
+import { getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
+import { bindConversationWorkspace, listConversationBindings, rebindTunnelSessions, enqueueSteerNote, enqueueRollbackNotice } from './src/mesh/session-hub.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -65,6 +67,11 @@ export function parseCliArgs(argv) {
     tool: '',
     since: '',
     q: '',
+    conv: '',
+    account: '',
+    mode: '',
+    scope: '',
+    force: false,
     limit: 200,
     timeoutMs: 3000
   };
@@ -86,8 +93,13 @@ export function parseCliArgs(argv) {
     if (a === '--active-only') { flags.activeOnly = true; continue; }
     if (a === '--archived') { flags.archived = true; continue; }
     if (a === '--missing') { flags.missing = true; continue; }
+    if (a === '--force' || a === '-f') { flags.force = true; continue; }
 
     const next = () => (i + 1 < argv.length ? argv[++i] : '');
+    if (a === '--conv' || a === '--conversation') { flags.conv = next(); continue; }
+    if (a === '--account') { flags.account = next(); continue; }
+    if (a === '--mode') { flags.mode = next(); continue; }
+    if (a === '--scope') { flags.scope = next(); continue; }
     if (a === '--url') { flags.url = next(); continue; }
     if (a === '--project' || a === '-p') { flags.project = next(); continue; }
     if (a === '--node' || a === '-n') { flags.node = next(); continue; }
@@ -928,6 +940,58 @@ export async function runHqCli(argv = process.argv.slice(2)) {
       ...auditRes
     };
     if (flags.failOnIssue && auditRes.summary.fail > 0) exitCode = 2;
+  } else if (command === 'timeline') {
+    const stub = loadOfflineBridgeStub(__dirname);
+    const wsKey = flags.project || positionals[0] || stub.activeWorkspace || 'mcp';
+    const wsRoot = stub.workspaces[wsKey] || stub.root;
+    const tl = getWorkspaceTimeline(wsRoot, { conversationId: flags.conv, account: flags.account, limit: flags.limit });
+    const bindings = listConversationBindings(stub.root, { workspace: flags.project || '' });
+    payload = { ...tl, command: 'timeline', workspace: wsKey, bindings: bindings.bindings };
+  } else if (command === 'undo') {
+    const stub = loadOfflineBridgeStub(__dirname);
+    const wsKey = flags.project || stub.activeWorkspace || 'mcp';
+    const wsRoot = stub.workspaces[wsKey] || stub.root;
+    const turnId = positionals[0] || '';
+    const mode = flags.mode || 'conversation_safe';
+    const res = await undoWorkspaceTurn(wsRoot, {
+      turnId,
+      conversationId: flags.conv,
+      account: flags.account,
+      mode,
+      force: Boolean(flags.force),
+      onRollbackNotice: (info) => enqueueRollbackNotice(stub.root, { ...info, workspace: wsKey })
+    });
+    payload = { command: 'undo', workspace: wsKey, ...res };
+    if (!res.ok) exitCode = res.conflict ? 2 : 1;
+  } else if (command === 'trash') {
+    const stub = loadOfflineBridgeStub(__dirname);
+    const wsKey = flags.project || stub.activeWorkspace || 'mcp';
+    const wsRoot = stub.workspaces[wsKey] || stub.root;
+    const sub = (positionals[0] || 'list').toLowerCase();
+    if (sub === 'restore') {
+      const trashId = positionals[1] || '';
+      payload = { command: 'trash', action: 'restore', workspace: wsKey, ...restoreTrashSync(wsRoot, trashId) };
+    } else {
+      const items = listTrashSync(wsRoot);
+      payload = { ok: true, command: 'trash', action: 'list', workspace: wsKey, count: items.length, items };
+    }
+  } else if (command === 'bind') {
+    const stub = loadOfflineBridgeStub(__dirname);
+    const wsKey = positionals[0] || flags.project || stub.activeWorkspace || 'mcp';
+    if (!flags.conv && positionals[1]) flags.conv = positionals[1];
+    if (!flags.conv) {
+      payload = { command: 'bind', ...listConversationBindings(stub.root, { workspace: flags.project || '' }) };
+    } else {
+      payload = { command: 'bind', ...bindConversationWorkspace(stub.root, { conversationId: flags.conv, account: flags.account, workspace: wsKey, mode: flags.mode || 'inherit' }) };
+    }
+  } else if (command === 'rebind') {
+    const stub = loadOfflineBridgeStub(__dirname);
+    const newOrigin = positionals[0] || '';
+    payload = { command: 'rebind', ...rebindTunnelSessions(stub.root, { newOrigin, conversationId: flags.conv, account: flags.account, workspace: flags.project, mode: flags.mode }) };
+  } else if (command === 'steer') {
+    const stub = loadOfflineBridgeStub(__dirname);
+    const noteText = positionals.join(' ').trim() || flags.q;
+    payload = { command: 'steer', ...enqueueSteerNote(stub.root, { text: noteText, conversationId: flags.conv, account: flags.account, workspace: flags.project, scope: flags.scope || (flags.conv ? 'conversation' : (flags.project ? 'workspace' : 'global')) }) };
   } else {
     return {
       exitCode: 1,

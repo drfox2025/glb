@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { listFilesRecursive } from './ide-syntax.mjs';
+import { getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './time-machine.mjs';
 
 function buildLineDiff(oldText, newText, maxLines = 120) {
   if (oldText === newText) return { addedLines: 0, removedLines: 0, diff: '' };
@@ -38,9 +39,39 @@ export async function manageSnapshots({
   action = 'list',
   snapshotId,
   paths: filterPaths,
+  conversationId = '',
+  account = '',
+  mode = 'conversation_safe',
+  force = false,
+  onRollbackNotice = null,
   jailedPath,
   autoindexWorkspace
 }) {
+  if (action === 'timeline') {
+    return { action: 'timeline', ...getWorkspaceTimeline(root, { conversationId, account }) };
+  }
+  if (action === 'undo') {
+    const res = await undoWorkspaceTurn(root, {
+      turnId: snapshotId || '',
+      conversationId,
+      account,
+      mode,
+      paths: filterPaths,
+      force,
+      onRollbackNotice
+    });
+    if (res.ok && autoindexWorkspace) void autoindexWorkspace(root);
+    return { action: 'undo', ...res };
+  }
+  if (action === 'trash_list') {
+    return { action: 'trash_list', items: listTrashSync(root) };
+  }
+  if (action === 'trash_restore') {
+    if (!snapshotId) throw Error('trash_restore requires snapshotId (trashId)');
+    const res = restoreTrashSync(root, snapshotId, { paths: filterPaths });
+    if (res.restored?.length && autoindexWorkspace) void autoindexWorkspace(root);
+    return { action: 'trash_restore', ...res };
+  }
   if (snapshotId !== undefined && (typeof snapshotId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(snapshotId))) {
     throw Error('Invalid snapshotId');
   }
@@ -110,7 +141,7 @@ export async function manageSnapshots({
     }
     try {
       const allAfterCreate = await listSnapshotEntries();
-      for (const oldSnap of allAfterCreate.slice(10)) {
+      for (const oldSnap of allAfterCreate.slice(50)) {
         const oldDir = await jailedPath(root, `.agents/snapshots/${oldSnap.snapshotId}`);
         await fs.rm(oldDir, { recursive: true, force: true }).catch(() => {});
       }

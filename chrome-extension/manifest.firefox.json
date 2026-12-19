@@ -1,0 +1,70 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Local Bridge Auto-Pilot (GLB)",
+  "version": "7.7.4",
+  "description": "Auto-Pilot background job wakeup, Always-Allow helper, and inline local media studio for Cloud Gemini + Gemini Local Bridge (GLB).",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "alarms",
+    "storage",
+    "activeTab",
+    "tabs",
+    "scripting",
+    "cookies",
+    "declarativeNetRequest",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "https://gemini.google.com/*",
+    "https://*.google.com/*",
+    "https://lh3.google.com/*",
+    "https://*.googleusercontent.com/*",
+    "https://lh3.googleusercontent.com/*",
+    "http://127.0.0.1:8787/*",
+    "http://localhost:8787/*",
+    "http://127.0.0.1:8788/*",
+    "http://localhost:8788/*",
+    "https://*.ts.net/*",
+    "https://*.trycloudflare.com/*",
+    "https://*.ngrok-free.app/*",
+    "https://*.ngrok.app/*"
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_title": "Gemini Local Bridge Auto-Pilot v7.7.4 (GLB)",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "glb-autopilot@drfox2025.github.io",
+      "strict_min_version": "128.0"
+    }
+  }
+}

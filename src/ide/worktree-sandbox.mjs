@@ -20,6 +20,20 @@ const OVERLAY_SKIP_DIRS = new Set([
   'ComputerMCP-Portable'
 ]);
 
+export function allocateSameVolumeScratchDir(root, prefix, runId) {
+  try {
+    if (root && fs.existsSync(root)) {
+      const base = path.join(root, '.agents', 'worktrees');
+      const target = path.join(base, `${prefix}-${runId}`);
+      fs.mkdirSync(target, { recursive: true });
+      return target;
+    }
+  } catch {}
+  const fallback = path.join(os.tmpdir(), `${prefix}-${runId}`);
+  fs.mkdirSync(fallback, { recursive: true });
+  return fallback;
+}
+
 function execFileAsync(bin, args, { cwd, timeoutMs = 60000 } = {}) {
   const childEnv = { ...process.env };
   delete childEnv.NODE_TEST_CONTEXT;
@@ -112,8 +126,7 @@ export async function runInShadowWorktree({
   }
 
   const runId = randomUUID().slice(0, 12);
-  const shadowDir = path.join(os.tmpdir(), `mcp-shadow-${runId}`);
-  fs.mkdirSync(shadowDir, { recursive: true });
+  const shadowDir = allocateSameVolumeScratchDir(root, 'mcp-shadow', runId);
 
   let usedGitWorktree = false;
   try {
@@ -433,8 +446,7 @@ export async function runCodingTask({
 
   const boundedCycles = Math.max(1, Math.min(5, Number(maxCycles) || 3));
   const runId = randomUUID().slice(0, 12);
-  const shadowDir = path.join(os.tmpdir(), `mcp-coding-${runId}`);
-  fs.mkdirSync(shadowDir, { recursive: true });
+  const shadowDir = allocateSameVolumeScratchDir(root, 'mcp-coding', runId);
   let usedGitWorktree = false;
 
   try {
@@ -626,7 +638,9 @@ export async function runCodingTask({
           const auditScript = process.env.AUDIT_APP_SCRIPT || path.join(os.homedir(), '.gemini', 'config', 'skills', 'audit-app', 'scripts', 'audit_project.py');
           const codeRels = [...trackedRels].filter((r) => /\.(?:mjs|cjs|js|ts|tsx|jsx|py|go|java|c|cpp|h|hpp|html)$/i.test(r));
           if (fs.existsSync(auditScript) && codeRels.length) {
-            const outJson = path.join(os.tmpdir(), `mcp-audit-${runId}-${cycle}.json`);
+            const auditDir = path.join(root, '.agents', 'worktrees');
+            try { fs.mkdirSync(auditDir, { recursive: true }); } catch {}
+            const outJson = path.join(fs.existsSync(auditDir) ? auditDir : os.tmpdir(), `mcp-audit-${runId}-${cycle}.json`);
             try {
               await execFileAsync(resolvePy(), ['-E', '-P', auditScript, shadowDir, '--mode', 'review', '--paths', ...codeRels, '--format', 'json', '-o', outJson], { cwd: shadowDir, timeoutMs: 45000 });
               const revDiags = [];

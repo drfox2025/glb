@@ -264,6 +264,52 @@ export async function startGui({bridge,getUrl,port=8788,host=process.env.GUI_BIN
         if(!bridge.ackAutopilotNudge)return send(200,{ok:true,claimed:true});
         return send(200,bridge.ackAutopilotNudge({nudgeId:body.nudgeId,conversationId:body.conversationId||'',tabId:body.tabId||''}));
       }
+      if((route==='/api/autopilot/bind'||route==='/api/autopilot/rebind'||route==='/api/autopilot/steer'||route==='/api/autopilot/undo'||route==='/api/autopilot/timeline')&&(req.method==='GET'||req.method==='POST'||req.method==='OPTIONS')){
+        const reqOrigin=req.headers.origin||'';
+        const allowedPillOrigin=reqOrigin!=='null'&&(!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin));
+        if(!allowedPillOrigin)return send(403,{error:'Origin denied'});
+        res.setHeader('Access-Control-Allow-Origin',reqOrigin||'*');
+        res.setHeader('Vary','Origin');
+        res.setHeader('Access-Control-Allow-Private-Network','true');
+        res.setHeader('Access-Control-Allow-Methods','GET, POST, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers','Content-Type, X-MCP-Extension, X-MCP-Dashboard');
+        if(req.method==='OPTIONS'){res.writeHead(204).end();return;}
+        if(req.method==='GET'&&route==='/api/autopilot/timeline'){
+          const ws=url.searchParams.get('workspace')||url.searchParams.get('ws')||'';
+          const convId=url.searchParams.get('convId')||url.searchParams.get('conversationId')||'';
+          const acct=url.searchParams.get('account')||'';
+          const limit=Number(url.searchParams.get('limit')||30);
+          const tl=bridge.getWorkspaceTimeline?bridge.getWorkspaceTimeline({workspace:ws,conversationId:convId,account:acct,limit}):{ok:false,turns:[]};
+          const bindings=bridge.listConversationBindings?bridge.listConversationBindings({workspace:ws}):{bindings:[]};
+          return send(200,{...tl,bindings:bindings.bindings||[]});
+        }
+        if(req.method==='GET'&&route==='/api/autopilot/bind'){
+          const ws=url.searchParams.get('workspace')||'';
+          return send(200,bridge.listConversationBindings?bridge.listConversationBindings({workspace:ws}):{ok:true,bindings:[]});
+        }
+        let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>32768)throw Error('Request too large');}
+        const body=cleanProtoObj(raw.trim()?JSON.parse(raw):{});
+        if(route==='/api/autopilot/bind'){
+          if(!bridge.bindConversation)return send(501,{error:'Conversation binding unavailable'});
+          return send(200,bridge.bindConversation(body));
+        }
+        if(route==='/api/autopilot/rebind'){
+          if(!bridge.rebindTunnelSessions)return send(501,{error:'Tunnel session rebinding unavailable'});
+          const activeMcpUrl=typeof getUrl==='function'?getUrl():'';
+          let detectedOrigin=body.newOrigin||'';
+          if(!detectedOrigin&&activeMcpUrl){try{detectedOrigin=new URL(activeMcpUrl).origin;}catch{}}
+          return send(200,bridge.rebindTunnelSessions({...body,newOrigin:detectedOrigin}));
+        }
+        if(route==='/api/autopilot/steer'){
+          if(!bridge.enqueueSteerNote)return send(501,{error:'Steer queue unavailable'});
+          return send(200,bridge.enqueueSteerNote(body));
+        }
+        if(route==='/api/autopilot/undo'){
+          if(!bridge.undoWorkspace)return send(501,{error:'Time-Machine undo unavailable'});
+          const out=await bridge.undoWorkspace(body);
+          return send(out.ok?200:(out.conflict?409:400),out);
+        }
+      }
       if(route.startsWith('/api/')&&route!=='/api/media'&&route!=='/api/public-url'&&route!=='/api/autopilot.js'&&route!=='/api/handbrake'&&!route.startsWith('/api/autopilot/')){
         if(req.headers['sec-fetch-site']==='cross-site'||req.headers.origin==='null')return send(403,{error:'Cross-site request denied'});
         if(req.headers.origin){
@@ -308,6 +354,32 @@ export async function startGui({bridge,getUrl,port=8788,host=process.env.GUI_BIN
         const force=url.searchParams.get('refresh')==='1';
         const overview=await buildHqOverview({bridge,fleetSlo:getFleetSlo(),getUrl,forceRefresh:force});
         return send(200,overview);
+      }
+      if(req.method==='GET'&&route==='/api/hq/timeline'){
+        const ws=url.searchParams.get('project')||url.searchParams.get('workspace')||'';
+        const convId=url.searchParams.get('conv')||url.searchParams.get('conversationId')||'';
+        const acct=url.searchParams.get('account')||'';
+        const limit=Number(url.searchParams.get('limit')||50);
+        const tl=bridge.getWorkspaceTimeline?bridge.getWorkspaceTimeline({workspace:ws,conversationId:convId,account:acct,limit}):{ok:false,turns:[]};
+        const bindings=bridge.listConversationBindings?bridge.listConversationBindings({workspace:ws}):{bindings:[]};
+        return send(200,{...tl,bindings:bindings.bindings||[]});
+      }
+      if(req.method==='POST'&&route==='/api/hq/undo'){
+        let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>32768)throw Error('Request too large');}
+        const body=cleanProtoObj(raw.trim()?JSON.parse(raw):{});
+        if(!bridge.undoWorkspace)return send(501,{error:'Time-Machine undo unavailable'});
+        const out=await bridge.undoWorkspace(body);
+        return send(out.ok?200:(out.conflict?409:400),out);
+      }
+      if(req.method==='GET'&&route==='/api/hq/trash'){
+        const ws=url.searchParams.get('project')||url.searchParams.get('workspace')||'';
+        return send(200,bridge.listWorkspaceTrash?bridge.listWorkspaceTrash({workspace:ws}):{ok:true,items:[]});
+      }
+      if(req.method==='POST'&&route==='/api/hq/trash/restore'){
+        let raw='';for await(const chunk of req){raw+=chunk;if(raw.length>16384)throw Error('Request too large');}
+        const body=cleanProtoObj(raw.trim()?JSON.parse(raw):{});
+        if(!bridge.restoreWorkspaceTrash)return send(501,{error:'Trash restore unavailable'});
+        return send(200,bridge.restoreWorkspaceTrash(body));
       }
       if(req.method==='GET'&&(route==='/api/hq/logs'||route==='/api/hq/evaluate')){
         const projParam=url.searchParams.get('project')||'all';

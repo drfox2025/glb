@@ -12,6 +12,13 @@ import { startGui } from './gui-server.mjs';
 import { persistUserSecret } from './src/security/approval.mjs';
 import { rehydrateWatchdogs, stopAllWatchdogs } from './src/mesh/watchdog.mjs';
 import {
+  getQuickTunnelBackoffStatus,
+  inspectTunnelOutputFor429,
+  recordQuickTunnel429,
+  clearQuickTunnelBackoff,
+  rebindTunnelSessions
+} from './src/mesh/session-hub.mjs';
+import {
   loadDotEnv,
   queryUserEnvWin32,
   ensureBridgeSecret,
@@ -346,38 +353,61 @@ try {
     }
     tunnel.once('exit',()=>{if(!stopping)void stop(1);});
   } else if (tunnelProvider === 'cloudflare') {
-    tunnel = spawn(cloudflaredBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${actualPort}`], {
-      cwd: REPO_ROOT,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, BRIDGE_SECRET: undefined }
-    });
-    const cfReady = await new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(false), 25000);
-      const onChunk = (chunk) => {
-        const text = String(chunk || '');
-        const m = text.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)\b/i);
-        if (m) {
-          domain = m[1];
-          process.env.TAILSCALE_DOMAIN ||= domain;
-          clearTimeout(timer);
-          resolve(true);
-        }
-      };
-      tunnel.stdout.on('data', onChunk);
-      tunnel.stderr.on('data', onChunk);
-      tunnel.once('error', () => { clearTimeout(timer); resolve(false); });
-      tunnel.once('exit', () => { clearTimeout(timer); resolve(false); });
-    });
-    if (!cfReady && !stopping) {
-      console.warn('[Computer MCP] Cloudflare Quick Tunnel did not assign a URL in time; falling back to local mode (127.0.0.1).');
-      await killTree(tunnel);
-      tunnel = undefined;
+    const backoffRoot = process.env.WORKSPACE_ROOT || REPO_ROOT;
+    const backoff = getQuickTunnelBackoffStatus(backoffRoot);
+    if (backoff.skip) {
+      console.warn(`[GLB] Cloudflare Quick Tunnel 429 cooldown active (${backoff.remainingSec}s remaining until ${backoff.nextRetryAt}, attempt #${backoff.attempts}); falling back to local mode (127.0.0.1).`);
       tunnelProvider = 'local';
       domain = process.env.LOCAL_DOMAIN || '127.0.0.1';
-    }
-    if (!stopping) {
-      await announceTunnelReady();
+      if (!stopping) await announceTunnelReady();
+    } else {
+      let saw429 = null;
+      tunnel = spawn(cloudflaredBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${actualPort}`], {
+        cwd: REPO_ROOT,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, BRIDGE_SECRET: undefined }
+      });
+      const cfReady = await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(false), 25000);
+        const onChunk = (chunk) => {
+          const text = String(chunk || '');
+          const rl = inspectTunnelOutputFor429(text);
+          if (rl.rateLimited && !saw429) {
+            saw429 = recordQuickTunnel429(backoffRoot, { retryAfterSec: rl.retryAfterSec, reason: text.trim().slice(0, 180) });
+            clearTimeout(timer);
+            resolve(false);
+            return;
+          }
+          const m = text.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)\b/i);
+          if (m) {
+            domain = m[1];
+            process.env.TAILSCALE_DOMAIN ||= domain;
+            clearQuickTunnelBackoff(backoffRoot);
+            try { rebindTunnelSessions(backoffRoot, { newOrigin: `https://${domain}` }); } catch {}
+            clearTimeout(timer);
+            resolve(true);
+          }
+        };
+        tunnel.stdout.on('data', onChunk);
+        tunnel.stderr.on('data', onChunk);
+        tunnel.once('error', () => { clearTimeout(timer); resolve(false); });
+        tunnel.once('exit', () => { clearTimeout(timer); resolve(false); });
+      });
+      if (!cfReady && !stopping) {
+        if (saw429) {
+          console.warn(`[GLB] Cloudflare Quick Tunnel hit HTTP 429 rate limit; persisted ${saw429.waitSec}s exponential backoff (attempt #${saw429.attempts}, retry after ${saw429.nextRetryAt}). Falling back to local mode.`);
+        } else {
+          console.warn('[Computer MCP] Cloudflare Quick Tunnel did not assign a URL in time; falling back to local mode (127.0.0.1).');
+        }
+        await killTree(tunnel);
+        tunnel = undefined;
+        tunnelProvider = 'local';
+        domain = process.env.LOCAL_DOMAIN || '127.0.0.1';
+      }
+      if (!stopping) {
+        await announceTunnelReady();
+      }
     }
   } else if (tunnelProvider === 'tailscale') {
     if(process.env.TAILSCALE_RESET_ALL==='1'){

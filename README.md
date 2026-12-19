@@ -8,17 +8,58 @@
 
 # Gemini Local Bridge (GLB)
 
-> **A forkable MCP framework skeleton** connecting Cloud Gemini (`gemini.google.com`) and local AI IDEs to your workspaces — with built-in Docker isolation, `cloudflared` HTTPS, an HQ dashboard, and pluggable coding harnesses.
+<p align="center">
+  <a href="https://github.com/drfox2025/glb/releases/tag/v0.0.2"><img src="https://img.shields.io/badge/release-v0.0.2-0f766e?style=flat-square" alt="Release v0.0.2"></a>
+  <img src="https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node >=20">
+  <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP-2563eb?style=flat-square" alt="MCP Streamable HTTP">
+  <img src="https://img.shields.io/badge/extension-Chrome%20%26%20Firefox%20MV3-ea580c?style=flat-square" alt="Chrome & Firefox MV3">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-4b5563?style=flat-square" alt="MIT License"></a>
+</p>
+
+<p align="center">
+  <b><a href="#quick-start-4-steps-to-connect-gemini">Quick Start</a></b> ·
+  <b><a href="#whats-new-in-v002">What's New in v0.0.2</a></b> ·
+  <b><a href="#managing-the-hq-dashboard-http1270018788">HQ Dashboard & CLI</a></b> ·
+  <b><a href="#about-this-skeleton--modular-upgrades">Modular Harnesses</a></b> ·
+  <b><a href="#-hướng-dẫn-sử-dụng-tiếng-việt">🇻🇳 Tiếng Việt</a></b>
+</p>
+
+> **A forkable Cloud-to-Local MCP framework** connecting Cloud Gemini (`gemini.google.com`) and desktop AI IDEs to your local workspaces — featuring **Multi-Account Shared-Project Concurrency**, **4-Layer Time-Machine Undo**, **Docker / Host-Lite isolation**, **`cloudflared` HTTPS**, an **HQ Dashboard**, and **pluggable coding harnesses**.
 
 **MIT Licensed · Single runtime npm dependency (`@modelcontextprotocol/sdk`) · Windows, macOS & Linux**
 
-[English](#quick-start-4-steps-to-connect-gemini) · [🇻🇳 Tiếng Việt](#-hướng-dẫn-sử-dụng-tiếng-việt)
+---
+
+## What's New in `v0.0.2`
+
+- **4-Layer Time-Machine Rollback (`src/ide/time-machine.mjs`)** — Isolated Shadow Git Vault (`.agents/undo.git` with lock-free per-call index) + Same-Volume Binary CAS (`.agents/cas/`, zero `C:` temp-drive exhaustion) + 14-day Soft-Trash Quarantine (`.agents/trash/`) + WAL-safe SQLite backups around `dsh_exec` + automatic `[WORKSPACE ROLLED BACK BY USER]` agent injection on the next turn.
+- **Multi-Account & Multi-Conversation Shared-Folder Concurrency (`src/mesh/session-hub.mjs`)** — Multiple Gemini chats across `/u/0`, `/u/1`, `/u/6` and local IDEs can work **concurrently on the same project folder** (`many-to-one` binding). Default **`conversation_safe` 1-Click Undo** rolls back *only* the files touched by that specific conversation while protecting concurrent edits from other threads.
+- **In-Page Shadow DOM Control Pill, Per-Chat Safety Modes & Live Steer** — Floating high-contrast pill inside `gemini.google.com` for per-chat project binding, safety modes (`inherit` · `read_only` · `ask` · `paused`), mid-turn `steer` notes (single chat or shared-project broadcast), 1-click Undo, and 1-click Tunnel Session Rebinding when `trycloudflare.com` URLs rotate.
+- **1-Line Bootstrap, Quick-Tunnel `429` Backoff & Cross-Browser MV3** — Zero-prerequisite `bootstrap.ps1` / `bootstrap.sh` installers with deterministic 32-char Chromium Extension ID generation, Firefox MV3 manifest (`chrome-extension/manifest.firefox.json`), and persisted Cloudflare `429` exponential backoff (`1m -> 5m -> 15m -> 30m -> 60m`).
 
 ---
 
 ## Quick Start: 4 Steps to Connect Gemini
 
 ### Step 1 — Run GLB
+
+**Fastest — 1-Line Bootstrap (Windows PowerShell or macOS/Linux)**
+```powershell
+# Windows (PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/drfox2025/glb/main/scripts/bootstrap.ps1 | iex"
+```
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/drfox2025/glb/main/scripts/bootstrap.sh | bash
+```
+
+<details>
+<summary><b>🤖 Or Paste This Prompt to Your Local Coding Agent (Claude Code / Codex / Cursor / Antigravity)</b></summary>
+
+```text
+Clone https://github.com/drfox2025/glb.git into ~/gemini-local-bridge, run `npm install`, `npm run build:ext`, and `npm run doctor`, register local IDEs with `npm run setup:ides`, start the bridge (`npm start`), and print the HQ Dashboard URL (http://127.0.0.1:8788) plus unpacked Chrome/Firefox extension path.
+```
+</details>
 
 **Option A — Docker (Recommended, Zero Host Installs)**
 Includes Node 22, Python 3, `git`, `ripgrep`, and **Cloudflare `cloudflared`** (`amd64` / `arm64`) inside a non-root container. Starts a live public `https://*.trycloudflare.com` endpoint automatically with no account needed.
@@ -70,7 +111,7 @@ npm run setup:ides
    - `@Local MCP list the files in my workspace and summarize WELCOME.md`
    - `@Local MCP run the tests and explain any failures`
 
-*(Optional)* Load the unpacked **`chrome-extension/`** folder in `chrome://extensions` (Developer mode) for inline image/video/3D media cards and Auto-Pilot wakeups when long background jobs finish.
+*(Optional)* Load the unpacked **`chrome-extension/`** folder in `chrome://extensions` (Developer mode) — or `manifest.firefox.json` in Firefox `about:debugging` (`>= 128`) — for inline image/video/3D media cards, Auto-Pilot wakeups, and the **in-page Shadow DOM Time-Machine / Live-Steer / Safety-Mode pill**.
 
 ---
 
@@ -94,10 +135,14 @@ The **`Gemini Local Bridge (GLB) HQ`** dashboard is your local control panel for
 - **HQ Monitoring Views:** Inspect **`Servers`**, **`Projects`**, **`Connections`**, **`Windows`**, **`Logs`**, and **`Gallery`** from one place.
 - **Task Plan & Memory:** Add or track checklist items (**`+ Add Task`**), reset the tool-call budget meter (**`Reset Meter`**), and export context with **`Copy Handoff Brief`**.
 - **Runtime Controls:** Apply config changes without dropping connections (**`Save settings (Zero-Drop)`** / **`Apply Live Controls`**), hot-reload runtime code (**`⚡ Hot Reload Runtime`**), or restart cleanly (**`Restart Server`**).
-- **Terminal Equivalent:** Manage and audit from the CLI anytime:
+- **Terminal Equivalent (including Time-Machine Undo & Shared Bindings):** Manage, roll back, and steer from the CLI anytime:
   ```bash
   npm run hq -- status
-  npm run hq -- issues --since 1h
+  npm run hq -- timeline --project mcp
+  npm run hq -- undo --conv <convId>           # Conversation-safe Undo (preserves concurrent chats!)
+  npm run hq -- bind <project> --conv <convId> --mode read_only
+  npm run hq -- steer "Keep exports backward-compatible" --project <project> --scope workspace
+  npm run hq -- trash list
   npm run hq -- audit
   ```
 
@@ -177,7 +222,22 @@ See [`SETUP.md`](./SETUP.md) for a quick configuration checklist and [`env.examp
 
 > **Lưu ý quan trọng nhất:** Khi chat với Gemini, bạn **bắt buộc phải gắn thẻ MCP** (ví dụ `@Local MCP` hoặc đúng tên connector bạn đã đặt) trong tin nhắn nếu muốn Gemini **đọc, ghi, sửa file hoặc chạy lệnh** tại workspace trên máy tính. Nếu không có thẻ `@...`, Gemini sẽ chỉ trả lời bình thường và **không truy cập** vào máy của bạn.
 
-### 1. Chạy GLB
+### 1. Chạy GLB (Phiên bản `v0.0.2`)
+
+> **Điểm mới trong `v0.0.2`:**
+> - **Hoàn tác Time-Machine 4 lớp an toàn theo từng cuộc hội thoại (`conversation_safe` Undo):** Nhiều cửa sổ chat Gemini trên nhiều tài khoản (`/u/0`, `/u/1`, `/u/6`) có thể **làm việc đồng thời trên cùng một thư mục dự án**. Khi bấm **Undo** ở một tab, GLB chỉ khôi phục đúng các file do tab đó sửa (kể cả SQLite và file xóa trong thùng rác tạm 14 ngày `.agents/trash/`), giữ nguyên 100% công việc của các cuộc hội thoại khác.
+> - **Thanh điều khiển nổi Shadow DOM ngay trên Gemini Web:** Chọn dự án dùng chung, chế độ an toàn riêng cho từng đoạn chat (`inherit` / `read_only` / `ask` / `paused`), gửi ghi chú điều hướng trực tiếp giữa lượt (`Steer`), bấm `1-Click Undo`, và kết nối lại phiên khi đổi link Quick-Tunnel (`Rebind Tunnel`).
+> - **Cài đặt 1 dòng lệnh & hỗ trợ cả Chrome lẫn Firefox MV3 (`manifest.firefox.json`).**
+
+**Nhanh nhất — Cài đặt tự động bằng 1 dòng lệnh:**
+```powershell
+# Windows (PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/drfox2025/glb/main/scripts/bootstrap.ps1 | iex"
+```
+```bash
+# macOS / Linux
+curl -fsSL https://raw.githubusercontent.com/drfox2025/glb/main/scripts/bootstrap.sh | bash
+```
 
 **Cách 1 — Dùng Docker (Khuyên dùng, không cần cài thêm trên máy)**
 Container đã tích hợp sẵn Node 22, Python 3, `git`, `ripgrep` và **Cloudflare `cloudflared`** (`amd64` / `arm64`). Khi chạy, hệ thống tự động tạo link `https://*.trycloudflare.com` công khai mà không cần đăng nhập tài khoản Cloudflare.
@@ -240,7 +300,8 @@ Dashboard **`Gemini Local Bridge (GLB) HQ`** là nơi điều khiển toàn bộ
 - **Giám sát hệ thống:** Chuyển nhanh giữa các mục **`Servers`**, **`Projects`**, **`Connections`**, **`Windows`**, **`Logs`**, và **`Gallery`**.
 - **Theo dõi công việc dài:** Thêm/xem checklist trong **`Task plan`** (**`+ Add Task`**), đặt lại bộ đếm với **`Reset Meter`**, hoặc xuất tóm tắt ngữ cảnh qua **`Copy Handoff Brief`**.
 - **Điều khiển runtime:** Áp dụng thay đổi không làm rớt kết nối (**`Save settings (Zero-Drop)`** / **`Apply Live Controls`**), nạp nóng code (**`⚡ Hot Reload Runtime`**), hoặc khởi động lại (**`Restart Server`**).
-- **Dùng nhanh qua terminal:** `npm run hq -- status` · `npm run hq -- issues --since 1h` · `npm run hq -- audit`.
+- **Dùng nhanh qua terminal (bao gồm Time-Machine Undo & Steer):**
+  `npm run hq -- status` · `npm run hq -- timeline` · `npm run hq -- undo --conv <convId>` · `npm run hq -- trash list` · `npm run hq -- audit`.
 
 ---
 

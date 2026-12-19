@@ -20,7 +20,8 @@ export function createBridgeAutopilotSubsystem({
   scheduler,
   getBrowserCleanseState,
   streamId,
-  getTelemetrySnap
+  getTelemetrySnap,
+  getConversationState = null
 }) {
   let autopilotNudge = { ok: true, seq: 0, nudgeId: 0, requestedAt: 0, reason: '', prompt: 'Proceed' };
   const autopilotOutbox = [];
@@ -185,8 +186,12 @@ export function createBridgeAutopilotSubsystem({
     } catch {}
     const schedView = localOnly ? { dueSchedules: [], nextSchedule: null } : scheduler.getDueRunsForTab({ convId, tabId, tabWs: tabWs || workspace, serverNow: now() });
     const tel = getTelemetrySnap();
+    const convState = (typeof getConversationState === 'function' && cleanConv && cleanConv !== 'root')
+      ? getConversationState({ conversationId: cleanConv, account: String(account || '').trim(), workspace: cleanTabWs || activeWorkspace })
+      : null;
     return {
       ...effectiveNudge,
+      ...(convState ? { conversationBinding: convState.binding || null, latestUndoableTurn: convState.latestTurn || null } : {}),
       latestSeq: autopilotNudge.seq,
       extensionVersion,
       streamId,
