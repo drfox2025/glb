@@ -640,6 +640,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     submitMediaAnnotation(message.url, message.payload).then(sendResponse).catch(err => sendResponse({ ok: false, error: String(err) }));
     return true;
   }
+  if (message.type === 'MCP_PILL_ACTION' && typeof message.endpoint === 'string') {
+    if (!/^\/api\/autopilot\/(?:bind|rebind|steer|undo|timeline)(?:\?|$)/.test(message.endpoint)) {
+      sendResponse({ ok: false, error: 'Disallowed pill endpoint' });
+      return false;
+    }
+    const baseOrigin = (typeof message.guiOrigin === 'string' && /^http:\/\/(?:127\.0\.0\.1|localhost):\d+$/.test(message.guiOrigin))
+      ? message.guiOrigin
+      : 'http://127.0.0.1:8788';
+    const method = message.method === 'GET' ? 'GET' : 'POST';
+    ensureCorsAndOriginRules()
+      .then(() => fetch(baseOrigin + message.endpoint, {
+        method,
+        headers: {
+          ...(method === 'POST' ? { 'Content-Type': 'application/json' } : {}),
+          'X-MCP-Extension': '1'
+        },
+        ...(method === 'POST' ? { body: JSON.stringify(message.payload || {}) } : {})
+      }))
+      .then((r) => r.json())
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+    return true;
+  }
   if (message.type === 'MCP_FETCH_TEXT_ASSET' && typeof message.url === 'string') {
     fetchTextAsset(message.url).then(sendResponse).catch(err => sendResponse({ ok: false, error: String(err) }));
     return true;

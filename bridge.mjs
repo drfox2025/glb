@@ -241,6 +241,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
   }
   const getBrowserCleanseState=()=>({seq:browserCleanseSeq,aggressive:browserCleanseAggressive,requestedAt:browserCleanseRequestedAt});
   const autopilotTabs=new Map();
+  const mcpSessionIdentity=new Map();
   function pruneAutopilotTabs(){
     const cutoff=now()-300000;
     for(const [k,v] of autopilotTabs){if(!v||(v.seenAt??0)<cutoff)autopilotTabs.delete(k);}
@@ -1202,12 +1203,25 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     try {
       if(closing||signal?.aborted) throw Error('Bridge shutting down or request aborted');
       const originTab=resolveOriginTabContext(typeof args?.workspace==='string'?args.workspace:'');
-      activeConvId=String(callCtx?.conversationId||originTab.convId||'').trim();
-      activeAcct=String(callCtx?.account||originTab.accountPrefix||'').trim();
+      const stickyIdent=(sessionKey&&sessionKey!=='default')?mcpSessionIdentity.get(sessionKey):null;
+      activeConvId=String(callCtx?.conversationId||originTab.convId||stickyIdent?.conversationId||'').trim();
+      activeAcct=String(callCtx?.account||originTab.accountPrefix||stickyIdent?.account||'').trim();
+      if(sessionKey&&sessionKey!=='default'&&activeConvId){
+        if(mcpSessionIdentity.size>=256)mcpSessionIdentity.delete(mcpSessionIdentity.keys().next().value);
+        mcpSessionIdentity.set(sessionKey,{conversationId:activeConvId,account:activeAcct});
+      }
+      if(activeConvId&&(callCtx?.urlWorkspace||callCtx?.urlMode)){
+        const existingBind=resolveConversationBinding(registryRoot,{conversationId:activeConvId,account:activeAcct});
+        if(!existingBind){
+          try{bindConversationWorkspace(registryRoot,{conversationId:activeConvId,account:activeAcct,workspace:callCtx.urlWorkspace||'',mode:callCtx.urlMode||'inherit'});}catch{}
+        }
+      }
       const convBinding=activeConvId?resolveConversationBinding(registryRoot,{conversationId:activeConvId,account:activeAcct}):null;
-      if(name!=='select_workspace'&&args?.workspace===undefined&&convBinding?.workspace&&workspaces[convBinding.workspace]){
-        callRoot=workspaces[convBinding.workspace];
-        entry.workspace=convBinding.workspace;
+      const fallbackUrlWs=(!convBinding?.workspace&&callCtx?.urlWorkspace&&workspaces[callCtx.urlWorkspace])?callCtx.urlWorkspace:'';
+      const boundTargetWs=(convBinding?.workspace&&workspaces[convBinding.workspace])?convBinding.workspace:fallbackUrlWs;
+      if(name!=='select_workspace'&&args?.workspace===undefined&&boundTargetWs){
+        callRoot=workspaces[boundTargetWs];
+        entry.workspace=boundTargetWs;
         entry.root=callRoot;
         await fs.mkdir(await jailedPath(callRoot,'.agents'),{recursive:true});
         callAudit=await jailedPath(callRoot,'.agents/remote-audit.jsonl');
@@ -3817,7 +3831,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const info={
         name:serverName,
         title:suite.nodeId===2?'Local MCP 2':'Local MCP',
-        version:'1.0.0',
+        version:'0.0.2',
         description:'Personal Computer workspace, local filesystem, XERJ search, and Docker sandbox bridge',
         icon:suite.pngDataUri,
         ...(httpsIconUrl?{iconUrl:httpsIconUrl,logoUrl:httpsIconUrl}:{}),
@@ -3832,7 +3846,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     if((pathname==='/'||pathname==='/health') && (req.method==='GET'||req.method==='HEAD')){
       const srvInfo=buildServerInfo();
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
-      res.end(JSON.stringify({ok:true,status:'online',transport:'streamable-http',server:serverName,title:srvInfo.title,version:'1.0.0',icon:srvInfo.icon,iconUrl:srvInfo.iconUrl||srvInfo.icon,icons:srvInfo.icons}));
+      res.end(JSON.stringify({ok:true,status:'online',transport:'streamable-http',server:serverName,title:srvInfo.title,version:srvInfo.version,icon:srvInfo.icon,iconUrl:srvInfo.iconUrl||srvInfo.icon,icons:srvInfo.icons}));
       return;
     }
     if(pathname==='/hq/workspace-meta' && req.method==='GET'){
@@ -3992,7 +4006,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const isPeerHop=req.headers['x-dibridge-media-hop']==='1'&&nudgeAuth.startsWith('Bearer ')&&matchesSecret(nudgeAuth.slice(7));
       const isLoopbackSocket=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
       const isProxied=Boolean(req.headers['tailscale-user-login']||req.headers['x-forwarded-for']||req.headers['x-forwarded-proto']||req.headers['x-forwarded-host']);
-      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^chrome-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
+      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
       if(!isPeerHop&&(!isLoopbackSocket||isProxied||!allowedOrigin)){
         res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({error:'Forbidden'}));
         return;
@@ -4020,7 +4034,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const reqOrigin=req.headers.origin||'';
       const isLoopbackSocket=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
       const isProxied=Boolean(req.headers['tailscale-user-login']||req.headers['x-forwarded-for']||req.headers['x-forwarded-proto']||req.headers['x-forwarded-host']);
-      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^chrome-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
+      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
       if(!isLoopbackSocket||isProxied||!allowedOrigin){
         res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({error:'Forbidden'}));
         return;
@@ -4036,7 +4050,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const reqOrigin=req.headers.origin||'';
       const isLoopbackSocket=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
       const isProxied=Boolean(req.headers['tailscale-user-login']||req.headers['x-forwarded-for']||req.headers['x-forwarded-proto']||req.headers['x-forwarded-host']);
-      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^chrome-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
+      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
       if(!isLoopbackSocket||isProxied||!allowedOrigin){
         res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({error:'Forbidden'}));
         return;
@@ -4054,7 +4068,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const reqOrigin=req.headers.origin||'';
       const isLoopbackSocket=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
       const isProxied=Boolean(req.headers['tailscale-user-login']||req.headers['x-forwarded-for']||req.headers['x-forwarded-proto']||req.headers['x-forwarded-host']);
-      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^chrome-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
+      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
       if(!isLoopbackSocket||isProxied||!allowedOrigin){
         res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({error:'Forbidden'}));
         return;
@@ -4078,7 +4092,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const reqOrigin=req.headers.origin||'';
       const isLoopbackSocket=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
       const isProxied=Boolean(req.headers['tailscale-user-login']||req.headers['x-forwarded-for']||req.headers['x-forwarded-proto']||req.headers['x-forwarded-host']);
-      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^chrome-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
+      const allowedOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
       if(!isLoopbackSocket||isProxied||!allowedOrigin){
         res.writeHead(403,{'Content-Type':'application/json','Cache-Control':'no-store'}).end(JSON.stringify({error:'Forbidden'}));
         return;
@@ -4103,7 +4117,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const isLoopbackSocket=['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket?.remoteAddress);
       const isProxied=Boolean(req.headers['tailscale-user-login']||req.headers['x-forwarded-for']||req.headers['x-forwarded-proto']||req.headers['x-forwarded-host']||req.headers['x-real-ip']||req.headers['cf-connecting-ip']);
       const isDirectLocal=isLoopbackSocket&&!isProxied;
-      const allowedLocalOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^chrome-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
+      const allowedLocalOrigin=!reqOrigin||reqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(reqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(reqOrigin);
       const sameTunnelOrigin=isSameHostHttpsOrigin(reqOrigin,req.headers['x-forwarded-host']||req.headers.host);
       if(req.method==='OPTIONS'){
         if(!isDirectLocal&&!sameTunnelOrigin&&reqOrigin!=='https://gemini.google.com'){
@@ -4208,10 +4222,13 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         try{
           const sessRec=effectiveSessionId?mcpSessions.get(effectiveSessionId):null;
           const statelessCloudTurn=Boolean(isGoogleCloudReq||(sessionProfile==='cloud'&&(!effectiveSessionId||sessRec?.statelessCloudTurn)));
+          const reqParams=(()=>{try{return new URL(req.url||'/','http://127.0.0.1').searchParams;}catch{return new URLSearchParams();}})();
           const out=await call(params.name,params.arguments,extra.signal,{
             sessionId:effectiveSessionId||'default',
-            conversationId:String(req.headers['x-mcp-conversation-id']||'').trim().slice(0,128),
-            account:String(req.headers['x-mcp-account']||'').trim().slice(0,64),
+            conversationId:String(req.headers['x-mcp-conversation-id']||reqParams.get('conv')||reqParams.get('chat')||'').trim().slice(0,128),
+            account:String(req.headers['x-mcp-account']||reqParams.get('acct')||reqParams.get('account')||'').trim().slice(0,64),
+            urlWorkspace:String(reqParams.get('ws')||reqParams.get('workspace')||'').trim().slice(0,64),
+            urlMode:String(reqParams.get('mode')||'').trim().slice(0,24),
             transactionId:String(req.headers['x-bridge-transaction-id']||'').trim().slice(0,64),
             isPeerForward:req.headers['x-bridge-peer-forward']==='1',
             isPeerSync:req.headers['x-bridge-peer-sync']==='1',
@@ -4281,7 +4298,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         }
       }
       res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});
-      res.end(JSON.stringify({status:'online',transport:'streamable-http',server:serverName,title:'Local MCP',version:'1.0.0',icon:buildServerInfo().icon,iconUrl:buildServerInfo().iconUrl,icons:buildServerInfo().icons,tools:(await getTools()).length}));
+      res.end(JSON.stringify({status:'online',transport:'streamable-http',server:serverName,title:'Local MCP',version:buildServerInfo().version,icon:buildServerInfo().icon,iconUrl:buildServerInfo().iconUrl,icons:buildServerInfo().icons,tools:(await getTools()).length}));
       return;
     }
     if(req.method!=='POST') {res.writeHead(405,{'Allow':'POST, GET, OPTIONS, HEAD'}).end();return;}

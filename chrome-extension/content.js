@@ -8864,7 +8864,23 @@
     const refs = { host, shadow, dot: q('dot'), lbl: q('lbl'), undoBtn: q('undoBtn'), togBtn: q('togBtn'), drawer: q('drawer'), wsSel: q('wsSel'), modeSel: q('modeSel'), bindBtn: q('bindBtn'), steerInp: q('steerInp'), scopeSel: q('scopeSel'), steerBtn: q('steerBtn'), rebindBtn: q('rebindBtn'), msg: q('msg') };
     const setMsg = (txt) => { refs.msg.textContent = String(txt || '').slice(0, 110); };
     const postPill = async (p, body) => {
-      const r = await fetch(getGuiOriginFromNudge() + p, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const guiOrigin = getGuiOriginFromNudge();
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+        try {
+          const bgRes = await new Promise((resolve, reject) => {
+            chrome.runtime.sendMessage({ type: 'MCP_PILL_ACTION', guiOrigin, endpoint: p, method: 'POST', payload: body }, (resp) => {
+              if (chrome.runtime.lastError) reject(new Error(chrome.runtime.lastError.message));
+              else resolve(resp);
+            });
+          });
+          if (bgRes && typeof bgRes === 'object') return bgRes;
+        } catch {}
+      }
+      const r = await fetch(guiOrigin + p, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-MCP-Extension': '1' },
+        body: JSON.stringify(body)
+      });
       return await r.json();
     };
     refs.togBtn.addEventListener('click', () => { refs.drawer.classList.toggle('open'); });
@@ -8921,7 +8937,7 @@
     const b = data.conversationBinding;
     const effWs = b?.workspace || data.activeWorkspace || 'mcp';
     const effMode = b?.mode || 'inherit';
-    if (document.activeElement !== refs.host) {
+    if (!refs.shadow.activeElement) {
       if (roots.includes(effWs)) refs.wsSel.value = effWs;
       refs.modeSel.value = effMode;
     }

@@ -404,6 +404,49 @@ try {
         tunnel = undefined;
         tunnelProvider = 'local';
         domain = process.env.LOCAL_DOMAIN || '127.0.0.1';
+      } else if (cfReady && !stopping && tunnel) {
+        const armCfRecovery = (activeChild) => {
+          activeChild.once('exit', () => {
+            if (stopping || tunnelProvider !== 'cloudflare') return;
+            const prevOrigin = domain ? `https://${domain}` : '';
+            setTimeout(() => {
+              if (stopping || tunnelProvider !== 'cloudflare') return;
+              const cd = getQuickTunnelBackoffStatus(backoffRoot);
+              if (cd.skip) {
+                console.warn(`[GLB] Cloudflare Quick Tunnel exited during 429 cooldown (${cd.remainingSec}s left); skipping auto-respawn.`);
+                return;
+              }
+              const nextChild = spawn(cloudflaredBin, ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${actualPort}`], {
+                cwd: REPO_ROOT,
+                windowsHide: true,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env: { ...process.env, BRIDGE_SECRET: undefined }
+              });
+              tunnel = nextChild;
+              const onReChunk = (chunk) => {
+                const txt = String(chunk || '');
+                const rl = inspectTunnelOutputFor429(txt);
+                if (rl.rateLimited) {
+                  recordQuickTunnel429(backoffRoot, { retryAfterSec: rl.retryAfterSec, reason: txt.trim().slice(0, 180) });
+                  void killTree(nextChild);
+                  return;
+                }
+                const m = txt.match(/https:\/\/([a-z0-9-]+\.trycloudflare\.com)\b/i);
+                if (m && m[1] !== domain) {
+                  domain = m[1];
+                  clearQuickTunnelBackoff(backoffRoot);
+                  try { rebindTunnelSessions(backoffRoot, { oldOrigin: prevOrigin, newOrigin: `https://${domain}` }); } catch {}
+                  void writeStartupStatus('ready', { port: Number(actualPort), guiPort: Number(new URL(gui.url).port), tunnelProvider, domain });
+                  console.log(`[GLB] Quick Tunnel auto-recovered on https://${domain} (sessions rebound).`);
+                }
+              };
+              nextChild.stdout.on('data', onReChunk);
+              nextChild.stderr.on('data', onReChunk);
+              armCfRecovery(nextChild);
+            }, 5000).unref?.();
+          });
+        };
+        armCfRecovery(tunnel);
       }
       if (!stopping) {
         await announceTunnelReady();

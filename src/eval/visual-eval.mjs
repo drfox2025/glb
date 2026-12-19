@@ -809,7 +809,10 @@ export async function evaluateVisualOutput({
     if (!telemetry?.ok) {
       try {
         const { executeCommand } = await import('../../androidcli.mjs');
-        telemetry = await executeCommand('ui-telemetry', { _: [], out: shotAbs, serial: devKey === 'note' ? 'RF8N10S2R5L' : '192.168.1.7:5555' });
+        const fallbackSerial = devKey === 'note'
+          ? (process.env.ANDROID_NOTE_SERIAL || undefined)
+          : (process.env.ANDROID_PRIMARY_SERIAL || undefined);
+        telemetry = await executeCommand('ui-telemetry', { _: [], out: shotAbs, ...(fallbackSerial ? { serial: fallbackSerial } : {}) });
       } catch (err) {
         return {
           ok: false,

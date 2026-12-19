@@ -69,7 +69,7 @@ const SEED_FIXES = [
   },
   {
     errorSignature: 'Galaxy S22 Ultra or Note 10 Lite offline sleeping ADB 5555',
-    rootCause: 'Wi-Fi power save or unplugged USB changed endpoint state between R5CT20TNMVD / 192.168.1.7:5555 (S22) and RF8N10S2R5L (Note 10 Lite).',
+    rootCause: 'Wi-Fi power save or unplugged USB changed endpoint state between <PRIMARY_SERIAL> / <DEVICE_LAN_IP>:5555 and <SECONDARY_SERIAL>.',
     solution: 'Query http://127.0.0.1:8808/api/wifi-kick for S22 MCP or http://127.0.0.1:8798/api/status for Note MCP via mcp-autostart-daemon.',
     tags: ['android', 's22', 'note10', 'wifi-adb'],
     workspace: 'mcp'

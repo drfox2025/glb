@@ -16,5 +16,5 @@ Auto-clustered from verified Fix Ledger and session recovery telemetry (cluster 
   - *Cause:* adb.exe is installed under %LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe and not always on system PATH.
   - *Action:* Resolve adb via resolveAdbBin() in androidcli.mjs or %LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe instead of bare "adb".
 - **[0.72 | fix_ledger | 1x]** *Trigger:* `Galaxy S22 Ultra or Note 10 Lite offline sleeping ADB 5555`
-  - *Cause:* Wi-Fi power save or unplugged USB changed endpoint state between R5CT20TNMVD / 192.168.1.7:5555 (S22) and RF8N10S2R5L (Note 10 Lite).
+  - *Cause:* Wi-Fi power save or unplugged USB changed endpoint state between <PRIMARY_SERIAL> / <DEVICE_LAN_IP>:5555 and <SECONDARY_SERIAL>.
   - *Action:* Query http://127.0.0.1:8808/api/wifi-kick for S22 MCP or http://127.0.0.1:8798/api/status for Note MCP via mcp-autostart-daemon.

@@ -34,6 +34,7 @@ fi
 
 if [ -d "${INSTALL_DIR}/.git" ]; then
   echo "[GLB] Updating existing GLB checkout..."
+  git -c safe.directory='*' -C "${INSTALL_DIR}" checkout -- chrome-extension/manifest.json chrome-extension/manifest.firefox.json >/dev/null 2>&1 || true
   git -c safe.directory='*' -C "${INSTALL_DIR}" pull --ff-only
 else
   echo "[GLB] Cloning GLB repository..."

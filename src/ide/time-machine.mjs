@@ -36,9 +36,57 @@ function normalizeRel(relPath) {
 
 function isProtectedInternalRel(rel) {
   const clean = normalizeRel(rel);
-  if (!clean || clean.includes('\0') || clean.split('/').includes('..')) return true;
+  if (!clean || clean.includes('\0') || clean.includes(':') || path.isAbsolute(clean) || clean.split('/').includes('..')) return true;
   const first = clean.split('/')[0].toLowerCase();
   return first === '.git' || first === '.agents' || first === '.bridge' || first === '.sessions';
+}
+
+/**
+ * Resolves a workspace-relative path while enforcing that NO existing ancestor directory
+ * or target file is a symlink/junction escaping the real workspace root.
+ */
+export function resolveJailedTimeMachinePathSync(root, relPath) {
+  const clean = normalizeRel(relPath);
+  if (isProtectedInternalRel(clean)) {
+    throw new Error(`Protected or unsafe Time-Machine path denied: ${relPath}`);
+  }
+  const realRoot = fs.realpathSync(root);
+  const segments = clean.split('/').filter(Boolean);
+  let cur = realRoot;
+  for (let i = 0; i < segments.length; i++) {
+    cur = path.join(cur, segments[i]);
+    if (fs.existsSync(cur)) {
+      const lst = fs.lstatSync(cur);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Symlink/junction denied in Time-Machine path: ${clean}`);
+      }
+      if (i < segments.length - 1 && !lst.isDirectory()) {
+        throw new Error(`Non-directory ancestor in Time-Machine path: ${clean}`);
+      }
+    }
+  }
+  const relFromRoot = path.relative(realRoot, cur);
+  if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    throw new Error(`Path escapes workspace root in Time-Machine: ${clean}`);
+  }
+  return cur;
+}
+
+// Per-workspace in-process mutex preventing concurrent undo-ledger.jsonl clobber
+const ledgerLocks = new Map();
+async function withLedgerLock(root, fn) {
+  const key = path.resolve(root);
+  const prev = ledgerLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  ledgerLocks.set(key, prev.catch(() => {}).then(() => gate));
+  await prev.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (ledgerLocks.get(key) === gate) ledgerLocks.delete(key);
+  }
 }
 
 export function computeFileSha256Sync(absPath, st = null) {
@@ -109,9 +157,13 @@ export function restoreFileFromCasSync(root, sha256, absDest) {
 export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnlyCas = false, maxFiles = 2000, maxScanMs = 450 } = {}) {
   const manifest = Object.create(null);
   let count = 0;
+  let truncated = false;
   const startedMs = Date.now();
   const walk = (relDir = '') => {
-    if (count >= maxFiles || (Date.now() - startedMs) > maxScanMs) return;
+    if (count >= maxFiles || (Date.now() - startedMs) > maxScanMs) {
+      truncated = true;
+      return;
+    }
     const absDir = relDir ? path.join(root, relDir) : root;
     let entries;
     try {
@@ -120,7 +172,10 @@ export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnly
       return;
     }
     for (const entry of entries) {
-      if (count >= maxFiles || (Date.now() - startedMs) > maxScanMs) break;
+      if (count >= maxFiles || (Date.now() - startedMs) > maxScanMs) {
+        truncated = true;
+        break;
+      }
       if (entry.isSymbolicLink()) continue;
       if (SKIP_SCAN_DIRS.has(entry.name)) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
@@ -145,13 +200,15 @@ export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnly
     }
   };
   walk('');
+  Object.defineProperty(manifest, '_truncated', { value: truncated, enumerable: false });
   return manifest;
 }
 
 function execGitVaultAsync(root, args, extraEnv = {}, timeoutMs = 12000) {
+  const envGit = process.env.GIT_BIN ? [process.env.GIT_BIN] : [];
   const gitBins = process.platform === 'win32'
-    ? ['git', 'D:\\AI\\tools\\git\\cmd\\git.exe', 'C:\\Program Files\\Git\\cmd\\git.exe']
-    : ['git'];
+    ? [...envGit, 'git', path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'cmd', 'git.exe')]
+    : [...envGit, 'git'];
   const bin = gitBins.find((b) => b === 'git' || fs.existsSync(b)) || 'git';
   return new Promise((resolve) => {
     execFile(
@@ -235,7 +292,12 @@ export function softTrashFilesSync(root, relPaths, meta = {}) {
   const trashDir = path.join(root, '.agents', 'trash', trashId);
   const movedFiles = [];
   for (const rel of valid) {
-    const abs = path.join(root, rel);
+    let abs;
+    try {
+      abs = resolveJailedTimeMachinePathSync(root, rel);
+    } catch {
+      continue;
+    }
     if (!fs.existsSync(abs)) continue;
     try {
       const st = fs.lstatSync(abs);
@@ -319,7 +381,7 @@ export function restoreTrashSync(root, trashId, { paths: filterPaths = null } = 
     const rel = normalizeRel(f.path);
     if (allow && !allow.has(rel)) continue;
     if (isProtectedInternalRel(rel)) continue;
-    const dst = path.join(root, rel);
+    const dst = resolveJailedTimeMachinePathSync(root, rel);
     const trashFile = path.join(dir, 'files', rel);
     if (fs.existsSync(trashFile)) {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -385,30 +447,32 @@ export function beginTimeMachineTurn(root, {
   // Ensure a pinned session baseline exists for this (account, conversationId) pair
   const existing = readTurnLedgerSync(root);
   const hasBaseline = existing.some((r) => r.pinned && r.actor === actor);
-  let preManifest = null;
-  if (!hasBaseline || fullScan) {
-    preManifest = scanWorkspaceManifestSync(root, {
-      storeInCas: !hasBaseline,
-      sqliteOnlyCas: hasBaseline
+  if (!hasBaseline) {
+    const baselineManifest = scanWorkspaceManifestSync(root, { storeInCas: true });
+    appendTurnLedgerSync(root, {
+      turnId: `base-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`,
+      transactionId: txId,
+      timestamp: new Date().toISOString(),
+      conversationId: conversationId || '',
+      account: account || '',
+      sessionId: sessionId || '',
+      actor,
+      tool: 'session_baseline',
+      kind: 'baseline',
+      pinned: true,
+      summary: `Pinned baseline for ${actor}`,
+      touchedFiles: Object.keys(baselineManifest),
+      preState: baselineManifest,
+      postState: baselineManifest
     });
-    if (!hasBaseline) {
-      appendTurnLedgerSync(root, {
-        turnId: `base-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`,
-        transactionId: txId,
-        timestamp: new Date().toISOString(),
-        conversationId: conversationId || '',
-        account: account || '',
-        sessionId: sessionId || '',
-        actor,
-        tool: 'session_baseline',
-        kind: 'baseline',
-        pinned: true,
-        summary: `Pinned baseline for ${actor}`,
-        touchedFiles: Object.keys(preManifest),
-        preState: preManifest,
-        postState: preManifest
-      });
-    }
+  }
+
+  let preManifest = null;
+  if (fullScan) {
+    preManifest = scanWorkspaceManifestSync(root, {
+      storeInCas: false,
+      sqliteOnlyCas: true
+    });
   }
 
   const preState = Object.create(null);
@@ -447,7 +511,9 @@ export function beginTimeMachineTurn(root, {
     sessionId: sessionId || '',
     actor,
     startedAt: new Date().toISOString(),
-    fullScan: Boolean(preManifest),
+    startedAtMs: Date.now(),
+    fullScan: Boolean(fullScan),
+    preScanTruncated: Boolean(preManifest && preManifest._truncated),
     preState
   };
 }
@@ -464,11 +530,34 @@ export async function finalizeTimeMachineTurn(ctx, { extraTouchedPaths = [], sum
 
   if (ctx.fullScan) {
     const postManifest = scanWorkspaceManifestSync(root, { storeInCas: false });
+    const postTruncated = Boolean(postManifest._truncated);
     const allPaths = new Set([...Object.keys(ctx.preState), ...Object.keys(postManifest)]);
     for (const rel of allPaths) {
       if (isProtectedInternalRel(rel)) continue;
-      const pre = ctx.preState[rel] || { exists: false, sha256: '', size: 0 };
-      const post = postManifest[rel] || { exists: false, sha256: '', size: 0 };
+      let pre = ctx.preState[rel];
+      let post = postManifest[rel];
+      // Guard 1: If postManifest truncated early, do NOT falsely treat an unscanned preState file as deleted!
+      if (!post && postTruncated) {
+        try {
+          const abs = resolveJailedTimeMachinePathSync(root, rel);
+          if (fs.existsSync(abs)) {
+            const st = fs.statSync(abs);
+            if (st.isFile() && st.size <= MAX_CAS_FILE_BYTES) {
+              post = { exists: true, sha256: computeFileSha256Sync(abs, st), size: st.size };
+            }
+          }
+        } catch {}
+      }
+      // Guard 2: If preManifest truncated early, do NOT falsely treat an old untouched file as newly created!
+      if (!pre && ctx.preScanTruncated && post) {
+        const turnStart = Number(ctx.startedAtMs) || 0;
+        const fileMtime = Number(post.mtimeMs) || 0;
+        if (turnStart > 0 && fileMtime > 0 && fileMtime < (turnStart - 50)) {
+          continue;
+        }
+      }
+      pre = pre || { exists: false, sha256: '', size: 0 };
+      post = post || { exists: false, sha256: '', size: 0 };
       if (pre.exists !== post.exists || pre.sha256 !== post.sha256) {
         touchedSet.add(rel);
       }
@@ -550,8 +639,38 @@ export async function finalizeTimeMachineTurn(ctx, { extraTouchedPaths = [], sum
     gitCommit,
     undoneAt: null
   };
-  appendTurnLedgerSync(root, record);
-  return record;
+  let finalRecord = null;
+  await withLedgerLock(root, async () => {
+    // If fullScan ran concurrently with another conversation, exclude files already recorded with identical post-sha by a peer turn since ctx.startedAt
+    let effectiveTouched = touchedFiles;
+    if (ctx.fullScan) {
+      const recentLedger = readTurnLedgerSync(root);
+      const peerClaimed = new Set();
+      for (const r of recentLedger) {
+        if (r.kind === 'mutation' && !r.undoneAt && r.actor !== ctx.actor && r.timestamp >= ctx.startedAt) {
+          for (const pRel of (r.touchedFiles || [])) {
+            if (r.postState?.[pRel]?.sha256 && r.postState[pRel].sha256 === postState[pRel]?.sha256) {
+              peerClaimed.add(pRel);
+            }
+          }
+        }
+      }
+      if (peerClaimed.size > 0) {
+        effectiveTouched = touchedFiles.filter((f) => !peerClaimed.has(f));
+        for (const pRel of peerClaimed) {
+          delete compactPre[pRel];
+          delete postState[pRel];
+        }
+      }
+    }
+    if (!effectiveTouched.length) return;
+    finalRecord = {
+      ...record,
+      touchedFiles: effectiveTouched
+    };
+    appendTurnLedgerSync(root, finalRecord);
+  });
+  return finalRecord;
 }
 
 export function getWorkspaceTimeline(root, { conversationId = '', account = '', limit = 50 } = {}) {
@@ -581,7 +700,11 @@ export function getWorkspaceTimeline(root, { conversationId = '', account = '', 
  *   protecting concurrent teammates/tabs on the shared folder unless force === true!
  * - mode === 'full_workspace': Full time-travel to a baseline/turn snapshot (soft-trashing newer untracked files).
  */
-export async function undoWorkspaceTurn(root, {
+export async function undoWorkspaceTurn(root, opts = {}) {
+  return withLedgerLock(root, () => undoWorkspaceTurnLocked(root, opts));
+}
+
+async function undoWorkspaceTurnLocked(root, {
   turnId = '',
   transactionId = '',
   conversationId = '',
@@ -646,7 +769,7 @@ export async function undoWorkspaceTurn(root, {
       const cur = currentManifest[rel] || { exists: false, sha256: '', size: 0 };
       if (cur.exists === want.exists && cur.sha256 === want.sha256) continue;
       preUndoState[rel] = cur;
-      const abs = path.join(root, rel);
+      const abs = resolveJailedTimeMachinePathSync(root, rel);
       if (want.exists && want.sha256) {
         restoreFileFromCasSync(root, want.sha256, abs);
         postUndoState[rel] = want;
@@ -745,7 +868,7 @@ export async function undoWorkspaceTurn(root, {
   for (const rel of candidateFiles) {
     if (isProtectedInternalRel(rel)) continue;
     const wantPre = target.preState?.[rel] || { exists: false, sha256: '', size: 0 };
-    const abs = path.join(root, rel);
+    const abs = resolveJailedTimeMachinePathSync(root, rel);
     if (fs.existsSync(abs)) {
       try {
         const st = fs.statSync(abs);

@@ -23,6 +23,7 @@ import {
 } from './src/mesh/hq-controller.mjs';
 import { getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
 import { bindConversationWorkspace, listConversationBindings, rebindTunnelSessions, enqueueSteerNote, enqueueRollbackNotice } from './src/mesh/session-hub.mjs';
+import { loadDotEnv, ensureWorkspaceRoot } from './src/infra/bootstrap-env.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,9 +138,17 @@ export function parseCliArgs(argv) {
 }
 
 function loadOfflineBridgeStub(installDir = __dirname) {
+  try { loadDotEnv(installDir); } catch {}
+  let primaryRoot = installDir;
+  if (!fs.existsSync(path.join(installDir, '.agents', 'workspaces.json'))) {
+    try {
+      const envWs = ensureWorkspaceRoot(installDir);
+      if (envWs && fs.existsSync(envWs)) primaryRoot = envWs;
+    } catch {}
+  }
   const workspaces = {};
   let activeWorkspace = 'mcp';
-  const cfgPath = path.join(installDir, '.agents', 'workspaces.json');
+  const cfgPath = path.join(primaryRoot, '.agents', 'workspaces.json');
   if (fs.existsSync(cfgPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
@@ -150,6 +159,7 @@ function loadOfflineBridgeStub(installDir = __dirname) {
     } catch {}
   }
   if (!workspaces.mcp) workspaces.mcp = installDir;
+  if (!workspaces.custom) workspaces.custom = primaryRoot;
   const dibridgePath = path.join(installDir, '.agents', 'dibridge.json');
   let peerWorkspaces = {};
   if (fs.existsSync(dibridgePath)) {
@@ -160,7 +170,7 @@ function loadOfflineBridgeStub(installDir = __dirname) {
   }
   return {
     name: 'Local MCP (offline)',
-    root: installDir,
+    root: primaryRoot,
     activeWorkspace,
     workspaces,
     getPeerWorkspaceRoots: () => peerWorkspaces,
@@ -181,6 +191,25 @@ async function fetchJsonSafe(url, timeoutMs = 3000) {
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function postJsonSafe(url, bodyObj = {}, timeoutMs = 4000) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-MCP-Dashboard': '1' },
+      body: JSON.stringify(bodyObj),
+      signal: ac.signal
+    });
+    const data = await res.json().catch(() => null);
+    if (!data) throw new Error(`HTTP ${res.status}`);
+    return { status: res.status, data };
   } finally {
     clearTimeout(timer);
   }
@@ -941,57 +970,165 @@ export async function runHqCli(argv = process.argv.slice(2)) {
     };
     if (flags.failOnIssue && auditRes.summary.fail > 0) exitCode = 2;
   } else if (command === 'timeline') {
-    const stub = loadOfflineBridgeStub(__dirname);
-    const wsKey = flags.project || positionals[0] || stub.activeWorkspace || 'mcp';
-    const wsRoot = stub.workspaces[wsKey] || stub.root;
-    const tl = getWorkspaceTimeline(wsRoot, { conversationId: flags.conv, account: flags.account, limit: flags.limit });
-    const bindings = listConversationBindings(stub.root, { workspace: flags.project || '' });
-    payload = { ...tl, command: 'timeline', workspace: wsKey, bindings: bindings.bindings };
+    const wsParam = flags.project || positionals[0] || '';
+    let liveDone = false;
+    if (!flags.offline) {
+      try {
+        const baseUrl = validateBaseUrl(flags.url, flags.allowRemote);
+        const qs = new URLSearchParams({
+          ...(wsParam ? { project: wsParam } : {}),
+          ...(flags.conv ? { conv: flags.conv } : {}),
+          ...(flags.account ? { account: flags.account } : {}),
+          limit: String(flags.limit)
+        });
+        const live = await fetchJsonSafe(`${baseUrl}/api/hq/timeline?${qs.toString()}`, flags.timeoutMs);
+        if (live && live.ok !== false) {
+          payload = { ...live, command: 'timeline', source: 'live_api', workspace: wsParam || 'active' };
+          liveDone = true;
+        }
+      } catch {}
+    }
+    if (!liveDone) {
+      const stub = loadOfflineBridgeStub(__dirname);
+      const wsKey = wsParam || stub.activeWorkspace || 'custom';
+      const wsRoot = stub.workspaces[wsKey] || stub.root;
+      const tl = getWorkspaceTimeline(wsRoot, { conversationId: flags.conv, account: flags.account, limit: flags.limit });
+      const bindings = listConversationBindings(stub.root, { workspace: flags.project || '' });
+      payload = { ...tl, command: 'timeline', source: 'offline_direct', workspace: wsKey, bindings: bindings.bindings };
+    }
   } else if (command === 'undo') {
-    const stub = loadOfflineBridgeStub(__dirname);
-    const wsKey = flags.project || stub.activeWorkspace || 'mcp';
-    const wsRoot = stub.workspaces[wsKey] || stub.root;
     const turnId = positionals[0] || '';
     const mode = flags.mode || 'conversation_safe';
-    const res = await undoWorkspaceTurn(wsRoot, {
-      turnId,
-      conversationId: flags.conv,
-      account: flags.account,
-      mode,
-      force: Boolean(flags.force),
-      onRollbackNotice: (info) => enqueueRollbackNotice(stub.root, { ...info, workspace: wsKey })
-    });
-    payload = { command: 'undo', workspace: wsKey, ...res };
-    if (!res.ok) exitCode = res.conflict ? 2 : 1;
+    let liveDone = false;
+    if (!flags.offline) {
+      try {
+        const baseUrl = validateBaseUrl(flags.url, flags.allowRemote);
+        const { data: live } = await postJsonSafe(`${baseUrl}/api/hq/undo`, {
+          workspace: flags.project || '',
+          turnId,
+          conversationId: flags.conv,
+          account: flags.account,
+          mode,
+          force: Boolean(flags.force)
+        }, flags.timeoutMs);
+        if (live && typeof live === 'object') {
+          payload = { command: 'undo', source: 'live_api', workspace: flags.project || 'active', ...live };
+          if (!live.ok) exitCode = live.conflict ? 2 : 1;
+          liveDone = true;
+        }
+      } catch {}
+    }
+    if (!liveDone) {
+      const stub = loadOfflineBridgeStub(__dirname);
+      const wsKey = flags.project || stub.activeWorkspace || 'custom';
+      const wsRoot = stub.workspaces[wsKey] || stub.root;
+      const res = await undoWorkspaceTurn(wsRoot, {
+        turnId,
+        conversationId: flags.conv,
+        account: flags.account,
+        mode,
+        force: Boolean(flags.force),
+        onRollbackNotice: (info) => enqueueRollbackNotice(stub.root, { ...info, workspace: wsKey })
+      });
+      payload = { command: 'undo', source: 'offline_direct', workspace: wsKey, ...res };
+      if (!res.ok) exitCode = res.conflict ? 2 : 1;
+    }
   } else if (command === 'trash') {
-    const stub = loadOfflineBridgeStub(__dirname);
-    const wsKey = flags.project || stub.activeWorkspace || 'mcp';
-    const wsRoot = stub.workspaces[wsKey] || stub.root;
     const sub = (positionals[0] || 'list').toLowerCase();
-    if (sub === 'restore') {
-      const trashId = positionals[1] || '';
-      payload = { command: 'trash', action: 'restore', workspace: wsKey, ...restoreTrashSync(wsRoot, trashId) };
-    } else {
-      const items = listTrashSync(wsRoot);
-      payload = { ok: true, command: 'trash', action: 'list', workspace: wsKey, count: items.length, items };
+    const trashId = positionals[1] || '';
+    let liveDone = false;
+    if (!flags.offline) {
+      try {
+        const baseUrl = validateBaseUrl(flags.url, flags.allowRemote);
+        if (sub === 'restore') {
+          const { data: live } = await postJsonSafe(`${baseUrl}/api/hq/trash/restore`, { workspace: flags.project || '', trashId }, flags.timeoutMs);
+          payload = { command: 'trash', action: 'restore', source: 'live_api', ...live };
+          liveDone = true;
+        } else {
+          const qs = new URLSearchParams(flags.project ? { project: flags.project } : {});
+          const live = await fetchJsonSafe(`${baseUrl}/api/hq/trash?${qs.toString()}`, flags.timeoutMs);
+          payload = { ok: true, command: 'trash', action: 'list', source: 'live_api', count: (live.items || []).length, ...live };
+          liveDone = true;
+        }
+      } catch {}
+    }
+    if (!liveDone) {
+      const stub = loadOfflineBridgeStub(__dirname);
+      const wsKey = flags.project || stub.activeWorkspace || 'custom';
+      const wsRoot = stub.workspaces[wsKey] || stub.root;
+      if (sub === 'restore') {
+        payload = { command: 'trash', action: 'restore', source: 'offline_direct', workspace: wsKey, ...restoreTrashSync(wsRoot, trashId) };
+      } else {
+        const items = listTrashSync(wsRoot);
+        payload = { ok: true, command: 'trash', action: 'list', source: 'offline_direct', workspace: wsKey, count: items.length, items };
+      }
     }
   } else if (command === 'bind') {
-    const stub = loadOfflineBridgeStub(__dirname);
-    const wsKey = positionals[0] || flags.project || stub.activeWorkspace || 'mcp';
+    const wsArg = positionals[0] || flags.project || '';
     if (!flags.conv && positionals[1]) flags.conv = positionals[1];
-    if (!flags.conv) {
-      payload = { command: 'bind', ...listConversationBindings(stub.root, { workspace: flags.project || '' }) };
-    } else {
-      payload = { command: 'bind', ...bindConversationWorkspace(stub.root, { conversationId: flags.conv, account: flags.account, workspace: wsKey, mode: flags.mode || 'inherit' }) };
+    let liveDone = false;
+    if (!flags.offline) {
+      try {
+        const baseUrl = validateBaseUrl(flags.url, flags.allowRemote);
+        if (!flags.conv) {
+          const qs = new URLSearchParams(flags.project ? { workspace: flags.project } : {});
+          const live = await fetchJsonSafe(`${baseUrl}/api/autopilot/bind?${qs.toString()}`, flags.timeoutMs);
+          payload = { command: 'bind', source: 'live_api', ...live };
+          liveDone = true;
+        } else {
+          const { data: live } = await postJsonSafe(`${baseUrl}/api/autopilot/bind`, {
+            conversationId: flags.conv,
+            account: flags.account,
+            workspace: wsArg,
+            mode: flags.mode || 'inherit'
+          }, flags.timeoutMs);
+          payload = { command: 'bind', source: 'live_api', ...live };
+          if (!live.ok) exitCode = 1;
+          liveDone = true;
+        }
+      } catch {}
+    }
+    if (!liveDone) {
+      const stub = loadOfflineBridgeStub(__dirname);
+      const wsKey = wsArg || stub.activeWorkspace || 'custom';
+      if (!flags.conv) {
+        payload = { command: 'bind', source: 'offline_direct', ...listConversationBindings(stub.root, { workspace: flags.project || '' }) };
+      } else {
+        payload = { command: 'bind', source: 'offline_direct', ...bindConversationWorkspace(stub.root, { conversationId: flags.conv, account: flags.account, workspace: wsKey, mode: flags.mode || 'inherit' }) };
+      }
     }
   } else if (command === 'rebind') {
-    const stub = loadOfflineBridgeStub(__dirname);
     const newOrigin = positionals[0] || '';
-    payload = { command: 'rebind', ...rebindTunnelSessions(stub.root, { newOrigin, conversationId: flags.conv, account: flags.account, workspace: flags.project, mode: flags.mode }) };
+    let liveDone = false;
+    if (!flags.offline) {
+      try {
+        const baseUrl = validateBaseUrl(flags.url, flags.allowRemote);
+        const { data: live } = await postJsonSafe(`${baseUrl}/api/autopilot/rebind`, { newOrigin, conversationId: flags.conv, account: flags.account, workspace: flags.project, mode: flags.mode }, flags.timeoutMs);
+        payload = { command: 'rebind', source: 'live_api', ...live };
+        liveDone = true;
+      } catch {}
+    }
+    if (!liveDone) {
+      const stub = loadOfflineBridgeStub(__dirname);
+      payload = { command: 'rebind', source: 'offline_direct', ...rebindTunnelSessions(stub.root, { newOrigin, conversationId: flags.conv, account: flags.account, workspace: flags.project, mode: flags.mode }) };
+    }
   } else if (command === 'steer') {
-    const stub = loadOfflineBridgeStub(__dirname);
     const noteText = positionals.join(' ').trim() || flags.q;
-    payload = { command: 'steer', ...enqueueSteerNote(stub.root, { text: noteText, conversationId: flags.conv, account: flags.account, workspace: flags.project, scope: flags.scope || (flags.conv ? 'conversation' : (flags.project ? 'workspace' : 'global')) }) };
+    const scope = flags.scope || (flags.conv ? 'conversation' : (flags.project ? 'workspace' : 'global'));
+    let liveDone = false;
+    if (!flags.offline) {
+      try {
+        const baseUrl = validateBaseUrl(flags.url, flags.allowRemote);
+        const { data: live } = await postJsonSafe(`${baseUrl}/api/autopilot/steer`, { text: noteText, conversationId: flags.conv, account: flags.account, workspace: flags.project, scope }, flags.timeoutMs);
+        payload = { command: 'steer', source: 'live_api', ...live };
+        if (!live.ok) exitCode = 1;
+        liveDone = true;
+      } catch {}
+    }
+    if (!liveDone) {
+      const stub = loadOfflineBridgeStub(__dirname);
+      payload = { command: 'steer', source: 'offline_direct', ...enqueueSteerNote(stub.root, { text: noteText, conversationId: flags.conv, account: flags.account, workspace: flags.project, scope }) };
+    }
   } else {
     return {
       exitCode: 1,

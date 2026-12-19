@@ -30,7 +30,10 @@ export function computeChromiumExtensionIdFromSpkiBase64(spkiB64) {
 export function buildFirefoxManifestObject(chromeManifest) {
   const ff = JSON.parse(JSON.stringify(chromeManifest));
   if (ff.key) delete ff.key;
-  // Firefox MV3 uses background.scripts instead of service_worker and omits chrome-only declarativeNetRequestWithHostAccess if unsupported
+  if (Array.isArray(ff.permissions)) {
+    ff.permissions = ff.permissions.filter((p) => p !== 'declarativeNetRequestWithHostAccess');
+  }
+  // Firefox MV3 uses background.scripts instead of service_worker
   ff.background = {
     scripts: ['background.js']
   };
