@@ -106,11 +106,12 @@ export function restoreFileFromCasSync(root, sha256, absDest) {
   statHashMemo.set(absDest, { mtimeMs: newSt.mtimeMs, size: newSt.size, sha256 });
 }
 
-export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnlyCas = false, maxFiles = 12000 } = {}) {
+export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnlyCas = false, maxFiles = 2000, maxScanMs = 450 } = {}) {
   const manifest = Object.create(null);
   let count = 0;
+  const startedMs = Date.now();
   const walk = (relDir = '') => {
-    if (count >= maxFiles) return;
+    if (count >= maxFiles || (Date.now() - startedMs) > maxScanMs) return;
     const absDir = relDir ? path.join(root, relDir) : root;
     let entries;
     try {
@@ -119,7 +120,7 @@ export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnly
       return;
     }
     for (const entry of entries) {
-      if (count >= maxFiles) break;
+      if (count >= maxFiles || (Date.now() - startedMs) > maxScanMs) break;
       if (entry.isSymbolicLink()) continue;
       if (SKIP_SCAN_DIRS.has(entry.name)) continue;
       const rel = relDir ? `${relDir}/${entry.name}` : entry.name;
