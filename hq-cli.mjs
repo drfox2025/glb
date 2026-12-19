@@ -23,7 +23,6 @@ import {
 } from './src/mesh/hq-controller.mjs';
 import { getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
 import { bindConversationWorkspace, listConversationBindings, rebindTunnelSessions, enqueueSteerNote, enqueueRollbackNotice } from './src/mesh/session-hub.mjs';
-import { loadDotEnv, ensureWorkspaceRoot } from './src/infra/bootstrap-env.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -137,14 +136,27 @@ export function parseCliArgs(argv) {
   };
 }
 
+function resolveEnvWorkspaceRoot(installDir) {
+  let wsEnv = process.env.WORKSPACE_ROOT || '';
+  if (!wsEnv) {
+    const envPath = path.join(installDir, '.env');
+    if (fs.existsSync(envPath)) {
+      try {
+        for (const rawLine of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+          const m = rawLine.trim().match(/^WORKSPACE_ROOT\s*=\s*(.+)$/);
+          if (m) { wsEnv = m[1].trim().replace(/^['"]|['"]$/g, ''); break; }
+        }
+      } catch {}
+    }
+  }
+  return wsEnv ? path.resolve(installDir, wsEnv) : '';
+}
+
 function loadOfflineBridgeStub(installDir = __dirname) {
-  try { loadDotEnv(installDir); } catch {}
   let primaryRoot = installDir;
   if (!fs.existsSync(path.join(installDir, '.agents', 'workspaces.json'))) {
-    try {
-      const envWs = ensureWorkspaceRoot(installDir);
-      if (envWs && fs.existsSync(envWs)) primaryRoot = envWs;
-    } catch {}
+    const envWs = resolveEnvWorkspaceRoot(installDir);
+    if (envWs && fs.existsSync(envWs)) primaryRoot = envWs;
   }
   const workspaces = {};
   let activeWorkspace = 'mcp';
