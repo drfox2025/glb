@@ -20,7 +20,13 @@ const stats = {
   savedBytes: 0
 };
 
-export function detectRtkBinary() {
+const RTK_CACHE_TTL_MS = 5 * 60 * 1000;
+let rtkBinaryCache = { checkedAt: 0, value: null };
+
+export function detectRtkBinary({ forceRefresh = false } = {}) {
+  if (!forceRefresh && rtkBinaryCache.checkedAt > 0 && (Date.now() - rtkBinaryCache.checkedAt) < RTK_CACHE_TTL_MS) {
+    return rtkBinaryCache.value;
+  }
   const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
   const candidates = [
     process.env.RTK_BIN,
@@ -32,7 +38,10 @@ export function detectRtkBinary() {
   ].filter(Boolean);
   for (const c of candidates) {
     try {
-      if (fs.statSync(c).isFile()) return c;
+      if (fs.statSync(c).isFile()) {
+        rtkBinaryCache = { checkedAt: Date.now(), value: c };
+        return c;
+      }
     } catch {}
   }
   try {
@@ -41,8 +50,12 @@ export function detectRtkBinary() {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000
     }).trim().split(/\r?\n/)[0];
-    if (found && fs.existsSync(found)) return found;
+    if (found && fs.existsSync(found)) {
+      rtkBinaryCache = { checkedAt: Date.now(), value: found };
+      return found;
+    }
   } catch {}
+  rtkBinaryCache = { checkedAt: Date.now(), value: null };
   return null;
 }
 

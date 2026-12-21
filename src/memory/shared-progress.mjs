@@ -123,28 +123,67 @@ export async function loadSharedProgress(root, nowMs = Date.now()) {
   }
 }
 
+const stateWriteQueues = new Map();
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+function enqueueStateWrite(key, fn) {
+  const prev = stateWriteQueues.get(key) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  stateWriteQueues.set(key, next);
+  return next.finally(() => {
+    if (stateWriteQueues.get(key) === next) stateWriteQueues.delete(key);
+  });
+}
+
+async function renameWithRetry(tmpFile, destFile, maxAttempts = 5) {
+  const delays = [20, 40, 70, 110, 150];
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await fs.rename(tmpFile, destFile);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!RETRYABLE_RENAME_CODES.has(err?.code) || attempt === maxAttempts - 1) {
+        throw err;
+      }
+      const jitter = Math.floor(Math.random() * 25);
+      await new Promise((r) => setTimeout(r, delays[attempt] + jitter));
+    }
+  }
+  throw lastErr;
+}
+
 export async function saveSharedProgress(root, state, eventEntry = null) {
   const { dir, stateFile, eventsFile } = statePaths(root);
-  await fs.mkdir(dir, { recursive: true });
-  const nowIso = new Date().toISOString();
-  const nextState = {
-    ...state,
-    version: 1,
-    updatedAt: nowIso,
-    activeClaims: pruneExpiredClaims(state.activeClaims, Date.now()),
-    releasedClaimIds: [...new Set(Array.isArray(state.releasedClaimIds) ? state.releasedClaimIds.filter(Boolean) : [])].slice(-64),
-    milestones: (state.milestones || []).slice(-24),
-    recentLearnings: (state.recentLearnings || []).slice(-24)
-  };
-  const tmpFile = path.join(dir, `.shared-progress-${randomUUID()}.tmp`);
-  await fs.writeFile(tmpFile, JSON.stringify(nextState, null, 2) + '\n', 'utf8');
-  await fs.rename(tmpFile, stateFile);
+  const queueKey = process.platform === 'win32' ? path.resolve(stateFile).toLowerCase() : path.resolve(stateFile);
+  return enqueueStateWrite(queueKey, async () => {
+    await fs.mkdir(dir, { recursive: true });
+    const nowIso = new Date().toISOString();
+    const nextState = {
+      ...state,
+      version: 1,
+      updatedAt: nowIso,
+      activeClaims: pruneExpiredClaims(state.activeClaims, Date.now()),
+      releasedClaimIds: [...new Set(Array.isArray(state.releasedClaimIds) ? state.releasedClaimIds.filter(Boolean) : [])].slice(-64),
+      milestones: (state.milestones || []).slice(-24),
+      recentLearnings: (state.recentLearnings || []).slice(-24)
+    };
+    const tmpFile = path.join(dir, `.shared-progress-${randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(tmpFile, JSON.stringify(nextState, null, 2) + '\n', 'utf8');
+      await renameWithRetry(tmpFile, stateFile);
+    } catch (err) {
+      await fs.unlink(tmpFile).catch(() => {});
+      throw err;
+    }
 
-  if (eventEntry) {
-    const line = JSON.stringify({ ts: nowIso, ...eventEntry }) + '\n';
-    await fs.appendFile(eventsFile, line, 'utf8').catch(() => {});
-  }
-  return nextState;
+    if (eventEntry) {
+      const line = JSON.stringify({ ts: nowIso, ...eventEntry }) + '\n';
+      await fs.appendFile(eventsFile, line, 'utf8').catch(() => {});
+    }
+    return nextState;
+  });
 }
 
 async function computeFileDigests(root, jailedPath, relFiles = []) {

@@ -16,7 +16,7 @@ import { parseTaskPlanProgress, toggleTaskPlanLine, appendSteeringTask, computeS
 import { MCP_PC_ICON_SVG, MCP_PC_ICON_DATA_URI, MCP_PC_ICON_PNG_DATA_URI, getMcpNodeIconSuite, serveMcpIcon } from './src/infra/mcp-icon.mjs';
 import { evaluateVisualOutput, isVisualDeliverablePath } from './src/eval/visual-eval.mjs';
 import { runPersonaLoop } from './src/eval/personaloop.mjs';
-import { beginTimeMachineTurn, finalizeTimeMachineTurn, getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
+import { beginTimeMachineTurn, beginTimeMachineTurnAsync, finalizeTimeMachineTurn, getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
 import { bindConversationWorkspace, resolveConversationBinding, listConversationBindings, rebindTunnelSessions, checkConversationSafetyMode, enqueueSteerNote, enqueueRollbackNotice, consumePendingNotices, formatPendingNoticesBanner } from './src/mesh/session-hub.mjs';
 import { recordFix, searchFixLedger, suggestFixesForFailure, getFixLedgerStats, dispatchFixLedgerAction } from './src/memory/fix-ledger.mjs';
 import { mineExternalHarnesses, createSecretEgressGuard } from './src/memory/memory-provenance.mjs';
@@ -1342,7 +1342,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             ...(Array.isArray(args.shadow_worktree?.edits)?args.shadow_worktree.edits.map(e=>e?.path).filter(Boolean):[])
           ];
           const needsExecScan=name==='dsh_exec'||name==='subagent_exec'||name==='run_command'||Boolean(args.dsh_exec||args.dsh_exec_chain?.length||args.dsh_ptc||args.daemon_exec);
-          tmTurnCtx=beginTimeMachineTurn(callRoot,{
+          tmTurnCtx=await beginTimeMachineTurnAsync(callRoot,{
             tool:name,
             conversationId:activeConvId,
             account:activeAcct,

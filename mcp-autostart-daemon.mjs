@@ -13,6 +13,7 @@ import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { probePublicFunnel, createFunnelHealState } from './src/infra/funnel-probe.mjs';
+import { runHostResourceGuard } from './src/infra/host-resource-guard.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,6 +23,7 @@ const PROJECT_ROOT = __dirname;
 const AGENTS_DIR = path.join(PROJECT_ROOT, '.agents');
 const LOGS_DIR = path.join(PROJECT_ROOT, 'logs');
 const STATUS_FILE = path.join(AGENTS_DIR, 'autostart-status.json');
+const RECONCILE_LOCK_FILE = path.join(AGENTS_DIR, 'autostart-reconcile.lock');
 const LOG_FILE = path.join(LOGS_DIR, 'autostart-daemon.log');
 
 const S22_DIR = './workspace';
@@ -224,13 +226,135 @@ export async function recycleDshIfIdle() {
   }
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export async function acquireInterProcessLock(
+  lockPath = RECONCILE_LOCK_FILE,
+  { staleMs = 45000, waitMs = 15000, pollMs = 200, reason = 'manual' } = {}
+) {
+  try {
+    fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  } catch {}
+  const deadline = Date.now() + Math.max(0, Number(waitMs) || 0);
+  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  while (true) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      try {
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, startedAt: Date.now(), reason }), 'utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+      return () => {
+        try {
+          const cur = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+          if (cur?.pid === process.pid && cur?.token === token) {
+            fs.rmSync(lockPath, { force: true });
+          }
+        } catch {
+          // Already removed or replaced
+        }
+      };
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null;
+      let reclaimed = false;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const owner = JSON.parse(raw);
+        const ageMs = Date.now() - Number(owner?.startedAt || 0);
+        if (!Number.isInteger(owner?.pid) || ageMs > staleMs || !isPidAlive(owner.pid)) {
+          fs.rmSync(lockPath, { force: true });
+          reclaimed = true;
+        }
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          if (Date.now() - st.mtimeMs > Math.min(staleMs, 5000)) {
+            fs.rmSync(lockPath, { force: true });
+            reclaimed = true;
+          }
+        } catch {
+          reclaimed = true;
+        }
+      }
+      if (reclaimed) continue;
+      if (Date.now() >= deadline) return null;
+      await new Promise((r) => setTimeout(r, Math.max(20, pollMs)));
+    }
+  }
+}
+
+export function createBridgeFreezeTracker({ threshold = 6, cooldownMs = 10 * 60 * 1000 } = {}) {
+  let consecutiveRecovering = 0;
+  let lastHealAt = -Infinity;
+  let totalHeals = 0;
+
+  return {
+    recordHealthy() {
+      consecutiveRecovering = 0;
+    },
+    recordUnresponsive(nowMs = Date.now()) {
+      consecutiveRecovering += 1;
+      const inCooldown = (nowMs - lastHealAt) < cooldownMs;
+      if (consecutiveRecovering >= threshold && !inCooldown) {
+        const count = consecutiveRecovering;
+        lastHealAt = nowMs;
+        totalHeals += 1;
+        consecutiveRecovering = 0;
+        return { shouldRecycleChild: true, consecutiveRecovering: count, totalHeals, reason: 'freeze_threshold_reached' };
+      }
+      return {
+        shouldRecycleChild: false,
+        consecutiveRecovering,
+        totalHeals,
+        reason: inCooldown ? 'cooldown' : 'below_threshold'
+      };
+    },
+    getState() {
+      return { consecutiveRecovering, lastHealAt, totalHeals, threshold, cooldownMs };
+    }
+  };
+}
+
+const bridgeFreezeTracker = createBridgeFreezeTracker({ threshold: 6, cooldownMs: 10 * 60 * 1000 });
+
+async function recycleHungComputerMcpChild() {
+  if (process.platform !== 'win32') return { recycledPids: [] };
+  const ps = [
+    '$supPids = @(Get-CimInstance Win32_Process -Filter "Name=\'ComputerMCP.exe\'" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId);',
+    'if (-not $supPids.Count) { "[]"; exit 0 }',
+    '$children = @(Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" -ErrorAction SilentlyContinue | Where-Object { $supPids -contains $_.ParentProcessId -and $_.CommandLine -like "*launcher.mjs*" });',
+    '$killed = @();',
+    'foreach ($c in $children) { try { Stop-Process -Id $c.ProcessId -Force -ErrorAction Stop; $killed += [int]$c.ProcessId } catch {} }',
+    'ConvertTo-Json -InputObject $killed -Compress'
+  ].join(' ');
+  const r = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], 10000);
+  let recycledPids = [];
+  try {
+    const parsed = JSON.parse((r.stdout || '').trim() || '[]');
+    recycledPids = Array.isArray(parsed) ? parsed : (Number.isFinite(parsed) ? [parsed] : []);
+  } catch {}
+  return { recycledPids };
+}
+
 async function ensureComputerMcp() {
   const probe = await httpRequestJson('http://127.0.0.1:8788/api/status', { timeoutMs: 6000 });
   if (probe.ok) {
+    bridgeFreezeTracker.recordHealthy();
     return { online: true, started: false, status: probe.json?.status || 'ready', tunnel: probe.json?.tunnel?.status || 'unknown' };
   }
   const bridgeProbe = await httpRequestJson('http://127.0.0.1:8787/', { timeoutMs: 4000 });
   if (bridgeProbe.status > 0) {
+    bridgeFreezeTracker.recordHealthy();
     return { online: true, started: false, status: 'ready', tunnel: 'active' };
   }
   // Avoid spawning duplicate ComputerMCP.exe supervisors if one is already running and mid-restart
@@ -239,14 +363,32 @@ async function ensureComputerMcp() {
     if (/ComputerMCP\.exe/i.test(tl.stdout)) {
       const settled = await waitForHttpOk('http://127.0.0.1:8788/api/status', 10000);
       if (settled.ok) {
+        bridgeFreezeTracker.recordHealthy();
         return { online: true, started: false, status: settled.json?.status || 'ready', tunnel: settled.json?.tunnel?.status || 'unknown' };
       }
       const bridgeRetry = await httpRequestJson('http://127.0.0.1:8787/', { timeoutMs: 3500 });
       if (bridgeRetry.status > 0) {
+        bridgeFreezeTracker.recordHealthy();
         return { online: true, started: false, status: 'ready', tunnel: 'active' };
       }
-      logLine('ComputerMCP.exe already running; skipping duplicate supervisor spawn while it recovers.');
-      return { online: false, started: false, status: 'recovering' };
+      const freezeDecision = bridgeFreezeTracker.recordUnresponsive(Date.now());
+      if (freezeDecision.shouldRecycleChild) {
+        logLine(`[FreezeHeal] ComputerMCP (:8788/:8787) unresponsive for ${freezeDecision.consecutiveRecovering} consecutive ticks while ComputerMCP.exe is alive — recycling hung launcher.mjs child process so supervisor auto-restarts it...`);
+        const { recycledPids } = await recycleHungComputerMcpChild();
+        await new Promise((r) => setTimeout(r, 3500));
+        const healed = await waitForHttpOk('http://127.0.0.1:8788/api/status', 20000);
+        if (healed.ok) bridgeFreezeTracker.recordHealthy();
+        logLine(`[FreezeHeal] Post-recycle result: online=${healed.ok} recycledPids=[${recycledPids.join(',')}]`);
+        return {
+          online: healed.ok,
+          started: false,
+          freezeHealed: true,
+          recycledPids,
+          status: healed.json?.status || (healed.ok ? 'ready' : 'recovering')
+        };
+      }
+      logLine(`ComputerMCP.exe already running; skipping duplicate supervisor spawn while it recovers (consecutive=${freezeDecision.consecutiveRecovering}/6, reason=${freezeDecision.reason}).`);
+      return { online: false, started: false, status: 'recovering', consecutiveRecovering: freezeDecision.consecutiveRecovering };
     }
   }
   logLine('ComputerMCP (:8788) offline — starting background supervisor...');
@@ -257,6 +399,7 @@ async function ensureComputerMcp() {
     pid = spawnDetachedHidden(process.execPath, [path.join(PROJECT_ROOT, 'launcher.mjs')], PROJECT_ROOT, 'launcher-autostart.log');
   }
   const ready = await waitForHttpOk('http://127.0.0.1:8788/api/status', 20000);
+  if (ready.ok) bridgeFreezeTracker.recordHealthy();
   logLine(`ComputerMCP start result: online=${ready.ok} pid=${pid}`);
   return { online: ready.ok, started: true, pid, status: ready.json?.status || (ready.ok ? 'ready' : 'starting') };
 }
@@ -347,7 +490,7 @@ async function ensureNoteMcp(reason = '', netSnap = null) {
   };
 }
 
-const funnelHealState = createFunnelHealState({ failThreshold: 2, cooldownMs: 10 * 60 * 1000 });
+const funnelHealState = createFunnelHealState({ failThreshold: 2, cooldownMs: 10 * 60 * 1000, primarySlowThresholdMs: 6500 });
 let lastPublicFunnelProbeAt = 0;
 let lastPublicFunnelResult = null;
 
@@ -453,7 +596,8 @@ async function ensureTailscaleAndFunnel(netSnap, reason = '') {
       const decision = funnelHealState.record(probe, nowMs, {
         wifiTransition: /wifi|ip-transition|ip-settle/i.test(reason),
         vpnActive: hasVpn,
-        selfOnline
+        selfOnline,
+        primarySlowThresholdMs: hasVpn ? 8000 : 6500
       });
       if (decision.shouldHeal) {
         const diag = (probe.results || []).map((r) => `${r.ip}:${r.ok ? `${r.status}/${r.rttMs}ms` : r.error}`).join(', ');
@@ -530,7 +674,7 @@ async function detectHostPython() {
     path.join(localAppData, 'Programs', 'Python', 'Python314', 'python.exe'),
     path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
     path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
-        'C:\\Users\\Public\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
+    'C:\\Users\\Public\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
   ].filter(Boolean);
   for (const c of candidates) {
     try { if (fs.statSync(c).isFile()) return c; } catch {}
@@ -743,14 +887,37 @@ function pollAnyDeskTraceDisconnects(tracePaths = ANYDESK_TRACES) {
   return disconnected;
 }
 
+let lastJevSpawnAt = 0;
+
 async function ensureJevNotary() {
   if (!fs.existsSync(JEV_NOTARY_SCRIPT)) {
     return { present: false };
   }
-  const probe = await httpRequestJson('http://127.0.0.1:11436/health', { timeoutMs: 2500 });
+  const probe = await httpRequestJson('http://127.0.0.1:11436/health', { timeoutMs: 8000 });
   if (probe.ok && probe.json?.kid) {
     return { present: true, online: true, started: false, kid: probe.json.kid, seq: probe.json.ledger_seq };
   }
+  // Singleton socket guard: if port 11436 does not refuse connection, an instance is already bound and busy under load.
+  const portAlreadyBound = await new Promise((resolve) => {
+    const netMod = process.getBuiltinModule('node:net');
+    const sock = netMod.connect({ host: '127.0.0.1', port: 11436, timeout: 2000 });
+    sock.on('connect', () => { sock.destroy(); resolve(true); });
+    sock.on('timeout', () => { sock.destroy(); resolve(true); });
+    sock.on('error', (err) => { sock.destroy(); resolve(Boolean(err && err.code !== 'ECONNREFUSED')); });
+  });
+  if (portAlreadyBound) {
+    const settled = await waitForHttpOk('http://127.0.0.1:11436/health', 12000);
+    if (settled.ok && settled.json?.kid) {
+      return { present: true, online: true, started: false, kid: settled.json.kid, seq: settled.json.ledger_seq };
+    }
+    logLine('Jev Notary (:11436) socket already bound under load; skipping duplicate spawn.');
+    return { present: true, online: false, started: false, recovering: true };
+  }
+  if (Date.now() - lastJevSpawnAt < 20000) {
+    logLine('Jev Notary (:11436) spawn cooldown active; skipping duplicate spawn.');
+    return { present: true, online: false, started: false, recovering: true, reason: 'spawn_cooldown' };
+  }
+  lastJevSpawnAt = Date.now();
   const pyBin = await detectHostPython();
   logLine(`Jev Notary (:11436) offline — starting ${JEV_NOTARY_SCRIPT} via ${pyBin}...`);
   const pid = spawnDetachedHidden(pyBin, [JEV_NOTARY_SCRIPT, '--port', '11436'], JEV_DIR, 'jev-notary-autostart.log');
@@ -762,61 +929,84 @@ async function ensureJevNotary() {
 export async function reconcileAll(reason = 'manual') {
   if (reconcileInFlight) return reconcileInFlight;
   reconcileInFlight = (async () => {
-    const startedAt = new Date().toISOString();
-    const netSnap = getActiveIpv4Snapshot();
-    const computerMcp = await ensureComputerMcp();
-    const jevNotary = await ensureJevNotary();
-    const s22Mcp = await ensureS22Mcp(reason, netSnap);
-    const noteMcp = await ensureNoteMcp(reason, netSnap);
-    const tailscale = await ensureTailscaleAndFunnel(netSnap, reason);
-    const shouldCheckModifiers = reason !== 'watchdog-tick' || !lastModifierGuardState.checkedAt || (Date.now() - Date.parse(lastModifierGuardState.checkedAt)) >= 120000;
-    const inputGuard = shouldCheckModifiers
-      ? await releaseOrphanedWin32Modifiers({
-          minIdleMs: /anydesk/i.test(reason) ? 1200 : 15000,
-          reason
-        })
-      : { ok: true, skipped: 'recent_check', stats: { ...lastModifierGuardState } };
-
-    const summary = {
-      ok: Boolean(computerMcp.online && (!jevNotary.present || jevNotary.online) && (!s22Mcp.present || s22Mcp.online)),
-      hostname: os.hostname(),
-      projectRoot: PROJECT_ROOT,
-      daemonPid: process.pid,
-      reason,
-      timestamp: new Date().toISOString(),
-      startedAt,
-      network: {
-        hasLanOrWifi: netSnap.hasLanOrWifi,
-        wifiIps: netSnap.wifiIps,
-        allIpv4: netSnap.list,
-        fingerprint: netSnap.fingerprint
-      },
-      services: {
-        computerMcp,
-        jevNotary,
-        s22Mcp,
-        noteMcp,
-        tailscale,
-        inputGuard
-      }
-    };
-
-    eventHistory.unshift({
-      time: summary.timestamp,
-      reason,
-      ok: summary.ok,
-      wifiIps: netSnap.wifiIps.map((x) => x.address),
-      computerMcpOnline: computerMcp.online,
-      s22Online: s22Mcp.present ? s22Mcp.online : null,
-      s22DeviceOnline: s22Mcp.present ? s22Mcp.deviceOnline : null,
-      funnelActions: tailscale.actionsApplied?.length || 0
-    });
-    if (eventHistory.length > 25) eventHistory.length = 25;
-
+    const releaseLock = await acquireInterProcessLock(RECONCILE_LOCK_FILE, { reason });
+    if (!releaseLock) {
+      logLine(`Reconcile skipped: inter-process lock held by another active autostart worker (reason=${reason})`);
+      try {
+        if (fs.existsSync(STATUS_FILE)) {
+          return { ...JSON.parse(fs.readFileSync(STATUS_FILE, 'utf8')), skipped: 'inter_process_lock_busy', reason };
+        }
+      } catch {}
+      return { ok: true, skipped: 'inter_process_lock_busy', reason, timestamp: new Date().toISOString() };
+    }
     try {
-      fs.writeFileSync(STATUS_FILE, JSON.stringify({ ...summary, history: eventHistory }, null, 2) + '\n', 'utf8');
-    } catch {}
-    return { ...summary, history: eventHistory };
+      const startedAt = new Date().toISOString();
+      const netSnap = getActiveIpv4Snapshot();
+      const computerMcp = await ensureComputerMcp();
+      const jevNotary = await ensureJevNotary();
+      const s22Mcp = await ensureS22Mcp(reason, netSnap);
+      const noteMcp = await ensureNoteMcp(reason, netSnap);
+      const tailscale = await ensureTailscaleAndFunnel(netSnap, reason);
+      const shouldCheckModifiers = reason !== 'watchdog-tick' || !lastModifierGuardState.checkedAt || (Date.now() - Date.parse(lastModifierGuardState.checkedAt)) >= 120000;
+      const inputGuard = shouldCheckModifiers
+        ? await releaseOrphanedWin32Modifiers({
+            minIdleMs: /anydesk/i.test(reason) ? 1200 : 15000,
+            reason
+          })
+        : { ok: true, skipped: 'recent_check', stats: { ...lastModifierGuardState } };
+      const resourceGuard = shouldCheckModifiers
+        ? await runHostResourceGuard({
+            reason,
+            detectHostPython,
+            execFileAsync,
+            logLine
+          })
+        : { ok: true, skipped: 'recent_check' };
+
+      const summary = {
+        ok: Boolean(computerMcp.online && (!jevNotary.present || jevNotary.online) && (!s22Mcp.present || s22Mcp.online)),
+        hostname: os.hostname(),
+        projectRoot: PROJECT_ROOT,
+        daemonPid: process.pid,
+        reason,
+        timestamp: new Date().toISOString(),
+        startedAt,
+        network: {
+          hasLanOrWifi: netSnap.hasLanOrWifi,
+          wifiIps: netSnap.wifiIps,
+          allIpv4: netSnap.list,
+          fingerprint: netSnap.fingerprint
+        },
+        services: {
+          computerMcp,
+          jevNotary,
+          s22Mcp,
+          noteMcp,
+          tailscale,
+          inputGuard,
+          resourceGuard
+        }
+      };
+
+      eventHistory.unshift({
+        time: summary.timestamp,
+        reason,
+        ok: summary.ok,
+        wifiIps: netSnap.wifiIps.map((x) => x.address),
+        computerMcpOnline: computerMcp.online,
+        s22Online: s22Mcp.present ? s22Mcp.online : null,
+        s22DeviceOnline: s22Mcp.present ? s22Mcp.deviceOnline : null,
+        funnelActions: tailscale.actionsApplied?.length || 0
+      });
+      if (eventHistory.length > 25) eventHistory.length = 25;
+
+      try {
+        fs.writeFileSync(STATUS_FILE, JSON.stringify({ ...summary, history: eventHistory }, null, 2) + '\n', 'utf8');
+      } catch {}
+      return { ...summary, history: eventHistory };
+    } finally {
+      releaseLock();
+    }
   })().finally(() => {
     reconcileInFlight = null;
   });
@@ -956,8 +1146,20 @@ if (isMain) {
         console.log(JSON.stringify({ delegatedToDaemon: true, ...existing.json }, null, 2));
         process.exit(0);
       }
-      // Daemon wasn't running yet: spawn it in background AND run an immediate pass
+      // Daemon wasn't running yet: spawn it in background and wait to delegate so we don't race reconcileAll() across processes
       spawnDetachedHidden(process.execPath, [__filename, '--daemon'], PROJECT_ROOT);
+      const daemonReady = await waitForHttpOk(`http://127.0.0.1:${DAEMON_PORT}/status`, 8000);
+      if (daemonReady.ok) {
+        const delegated = await httpRequestJson(`http://127.0.0.1:${DAEMON_PORT}/reconcile`, {
+          method: 'POST',
+          body: { reason },
+          timeoutMs: 20000
+        });
+        if (delegated.ok && delegated.json) {
+          console.log(JSON.stringify({ spawnedDaemon: true, delegatedToDaemon: true, ...delegated.json }, null, 2));
+          process.exit(0);
+        }
+      }
       const snap = await reconcileAll(reason);
       console.log(JSON.stringify({ spawnedDaemon: true, ...snap }, null, 2));
       process.exit(0);

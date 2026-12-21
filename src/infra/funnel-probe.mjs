@@ -162,7 +162,7 @@ export function createFunnelHealState({
   let lastHealAt = -Infinity;
 
   return {
-    record(probeResult, nowMs = Date.now(), { wifiTransition = false, vpnActive = false, selfOnline = false } = {}) {
+    record(probeResult, nowMs = Date.now(), { wifiTransition = false, vpnActive = false, selfOnline = false, primarySlowThresholdMs: callPrimarySlowThresholdMs } = {}) {
       const fullHealthy = Boolean(probeResult?.ok && !probeResult?.degraded);
       if (fullHealthy) {
         consecutiveFailures = 0;
@@ -171,10 +171,11 @@ export function createFunnelHealState({
 
       // Multi-POP GeoDNS/anycast guard: if at least one public Funnel ingress POP responds fast,
       // Funnel is serving public traffic; tearing down Tailscale would sever live conversations.
+      const effPrimarySlowMs = Number.isFinite(callPrimarySlowThresholdMs) ? callPrimarySlowThresholdMs : primarySlowThresholdMs;
       const primaryFastEnough = Boolean(
         !healOnDegraded &&
         probeResult?.ok &&
-        (probeResult.minRttMs === null || probeResult.minRttMs <= primarySlowThresholdMs)
+        (probeResult.minRttMs === null || probeResult.minRttMs <= effPrimarySlowMs)
       );
       if (primaryFastEnough) {
         consecutiveFailures = 0;

@@ -11,7 +11,8 @@
       existingCtrl.mcpIsolationGuard === 3 &&
       existingCtrl.mcpAnnotationGuard === 1 &&
       existingCtrl.mcpSchedulerGuard === 1 &&
-      existingCtrl.mcpBlankThinkingGuard === 2
+      existingCtrl.mcpBlankThinkingGuard === 2 &&
+      existingCtrl.mcpUnifiedControlGuard === 1
     );
     if (!isSameRelease) {
       existingCtrl?.stop?.(`Upgrading to Auto-Pilot v${EXT_VERSION}`, true);
@@ -24,7 +25,7 @@
       return;
     }
   } else if (window._geminiAutoPilotController) {
-    if (bootedWithExtRuntime && window._geminiAutoPilotController.extVersion === EXT_VERSION && window._geminiAutoPilotController.mcpBlankThinkingGuard === 2) {
+    if (bootedWithExtRuntime && window._geminiAutoPilotController.extVersion === EXT_VERSION && window._geminiAutoPilotController.mcpBlankThinkingGuard === 2 && window._geminiAutoPilotController.mcpUnifiedControlGuard === 1) {
       return;
     }
     try { window._geminiAutoPilotController.stop(`Restarting Auto-Pilot v${EXT_VERSION}`, true); } catch {}
@@ -1300,7 +1301,7 @@
           } else if (/note[-_\s]*mcp|note_|:8443/i.test(rawSrc + ' ' + rowText)) {
             nodeType = 'n10';
             targetPng = MCP_N10_PNG_URI;
-          } else if (/node=2|n1-computer|(?:Local\s*MCP|remote-workspace-bridge)\s*2\b/i.test(rawSrc + ' ' + rowText)) {
+          } else if (/node=2|node-peer-2|(?:Local\s*MCP|remote-workspace-bridge)\s*2\b/i.test(rawSrc + ' ' + rowText)) {
             nodeType = '2';
             targetPng = MCP_N2_PNG_URI;
           }
@@ -6409,7 +6410,12 @@
       document.removeEventListener('keydown', onUserSubmitKey, true);
       document.removeEventListener('click', onUserSubmitClick, true);
       if (window._geminiMcpIconObserver) { window._geminiMcpIconObserver.disconnect(); window._geminiMcpIconObserver = null; }
+      try { unifiedPopoverRefs?.cleanup?.(); } catch {}
       document.getElementById('gemini-autopilot-badge')?.remove();
+      document.getElementById('gemini-autopilot-popover')?.remove();
+      document.getElementById('glb-tm-shadow-host')?.remove();
+      unifiedPopoverRefs = null;
+      unifiedPopoverOpen = false;
     } else {
       const forceBtn = document.getElementById('gemini-autopilot-force');
       if (forceBtn) forceBtn.textContent = '▶ ON';
@@ -6425,40 +6431,53 @@
     return 'N1';
   }
 
+  var unifiedPopoverRefs = null;
+  var unifiedPopoverOpen = false;
+
   document.getElementById('gemini-autopilot-badge')?.remove();
+  document.getElementById('gemini-autopilot-popover')?.remove();
+  document.getElementById('glb-tm-shadow-host')?.remove();
   const badge = document.createElement('div');
   badge.id = 'gemini-autopilot-badge';
+  badge.setAttribute('role', 'button');
+  badge.setAttribute('tabindex', '0');
+  badge.setAttribute('aria-haspopup', 'dialog');
+  badge.setAttribute('aria-expanded', 'false');
+  badge.setAttribute('aria-label', 'Computer MCP Unified Control');
   const savedBadgePos = (() => {
     try { return JSON.parse(localStorage.getItem('_geminiAutoPilotBadgePos_v2') || 'null'); } catch { return null; }
   })();
   const initTop = Number.isFinite(savedBadgePos?.top)
-    ? Math.max(8, Math.min(Math.max(8, window.innerHeight - 62), savedBadgePos.top))
-    : Math.max(8, Math.round(window.innerHeight * 0.45));
+    ? Math.max(8, Math.min(Math.max(8, window.innerHeight - 66), savedBadgePos.top))
+    : Math.max(8, window.innerHeight - 132);
   const initRight = Number.isFinite(savedBadgePos?.right)
     ? Math.max(6, Math.min(Math.max(6, window.innerWidth - 62), savedBadgePos.right))
     : 8;
-  badge.style.cssText = `position:fixed;top:${initTop}px;right:${initRight}px;z-index:999999;width:54px;min-height:54px;box-sizing:border-box;background:#EEF4FF;color:#1E3A8A;border:1px solid #BFDBFE;border-radius:13px;padding:5px 4px;font-family:system-ui,-apple-system,sans-serif;font-size:10.5px;font-weight:700;box-shadow:0 4px 12px rgba(30,58,138,0.14);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;cursor:grab;user-select:none;touch-action:none;`;
-  badge.title = 'Auto-Pilot Active (0 approved, 0 proceeded) — Drag to move anywhere, click top to pause/stop';
+  badge.style.cssText = `position:fixed;top:${initTop}px;right:${initRight}px;z-index:999999;width:56px;min-height:58px;box-sizing:border-box;background:#EEF4FF;color:#1E3A8A;border:1px solid #BFDBFE;border-radius:13px;padding:5px 4px;font-family:system-ui,-apple-system,sans-serif;font-size:10.5px;font-weight:700;box-shadow:0 6px 16px rgba(15,23,42,0.16);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;cursor:pointer;user-select:none;touch-action:none;`;
+  badge.title = 'Computer MCP Unified Control — Click to open Project/Safety/Steer/Undo panel, click ▶ button to Nudge, Shift+Click to Pause/Resume, drag to move';
   const topBadgeRow = document.createElement('div');
   topBadgeRow.style.cssText = 'display:flex;align-items:center;justify-content:center;gap:3px;pointer-events:none;width:100%;';
+  const modeDot = document.createElement('span');
+  modeDot.id = 'gemini-autopilot-mode-dot';
+  modeDot.style.cssText = 'width:6px;height:6px;border-radius:50%;background:#10B981;flex-shrink:0;pointer-events:none;';
   const pcIcon = document.createElement('img');
   pcIcon.id = 'gemini-autopilot-icon';
+  pcIcon.alt = 'MCP node';
   pcIcon.src = /2\b/.test(detectActiveConnector()) ? MCP_N2_PNG_URI : MCP_N1_PNG_URI;
   pcIcon.style.cssText = 'width:13px;height:13px;object-fit:contain;border-radius:3px;flex-shrink:0;pointer-events:none;';
   const status = document.createElement('span');
   status.id = 'gemini-autopilot-status';
   status.textContent = 'AP';
   status.style.cssText = 'white-space:nowrap;letter-spacing:-0.02em;font-size:10px;line-height:1;';
-  topBadgeRow.append(pcIcon, status);
+  topBadgeRow.append(modeDot, pcIcon, status);
   const forceBtn = document.createElement('button');
   forceBtn.id = 'gemini-autopilot-force';
   forceBtn.type = 'button';
+  forceBtn.setAttribute('aria-label', 'Approve or Nudge Auto-Pilot');
   forceBtn.textContent = `▶ ${shortConn()}`;
-  forceBtn.style.cssText = 'background:#DBEAFE;color:#1E3A8A;border:1px solid #93C5FD;border-radius:7px;padding:2px 4px;width:44px;font-size:9.5px;font-weight:700;cursor:pointer;line-height:1.15;white-space:nowrap;text-align:center;';
+  forceBtn.style.cssText = 'background:#1D4ED8;color:#FFFFFF;border:1px solid #1E40AF;border-radius:7px;padding:3px 4px;width:46px;font-size:9.5px;font-weight:700;cursor:pointer;line-height:1.15;white-space:nowrap;text-align:center;text-shadow:0 1px 2px rgba(15,23,42,0.45);';
   let suppressNextBadgeClick = false;
-  forceBtn.onclick = event => {
-    event.stopPropagation();
-    if (suppressNextBadgeClick) { suppressNextBadgeClick = false; return; }
+  const triggerManualForceNudge = () => {
     if (!active()) resume('Resumed via force button');
     expandCollapsedToolDrawers(true);
     refreshReusedAllowButtons();
@@ -6467,6 +6486,11 @@
       return;
     }
     void forceProceed('Manual force button');
+  };
+  forceBtn.onclick = event => {
+    event.stopPropagation();
+    if (suppressNextBadgeClick) { suppressNextBadgeClick = false; return; }
+    triggerManualForceNudge();
   };
   let dragState = null;
   badge.addEventListener('pointerdown', event => {
@@ -6499,12 +6523,13 @@
     if (nextRight <= 14) nextRight = 8;
     badge.style.top = `${nextTop}px`;
     badge.style.right = `${nextRight}px`;
+    positionUnifiedControlPopover();
   });
   const endBadgeDrag = event => {
     if (!dragState || event.pointerId !== dragState.pointerId) return;
     const wasMoved = dragState.moved;
     dragState = null;
-    badge.style.cursor = 'grab';
+    badge.style.cursor = 'pointer';
     try { badge.releasePointerCapture(event.pointerId); } catch {}
     if (wasMoved) {
       suppressNextBadgeClick = true;
@@ -6515,24 +6540,43 @@
           right: parseInt(badge.style.right, 10) || 8
         }));
       } catch {}
+      positionUnifiedControlPopover();
     }
   };
   badge.addEventListener('pointerup', endBadgeDrag);
   badge.addEventListener('pointercancel', endBadgeDrag);
   badge.append(topBadgeRow, forceBtn);
-  badge.onclick = () => {
+  badge.onclick = event => {
     if (suppressNextBadgeClick) { suppressNextBadgeClick = false; return; }
-    if (!active()) { resume('Resumed by badge click'); return; }
-    if (confirm('Stop Gemini Auto-Pilot?')) stop('Stopped', true);
+    if (event?.shiftKey) {
+      if (!active()) resume('Resumed via Shift+Click');
+      else stop('Paused via Shift+Click', false);
+      return;
+    }
+    toggleUnifiedControlPopover();
   };
+  badge.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      toggleUnifiedControlPopover();
+    }
+  });
   document.body.appendChild(badge);
 
   function updateBadge(reason) {
     const st = document.getElementById('gemini-autopilot-status');
     const fb = document.getElementById('gemini-autopilot-force');
     const bg = document.getElementById('gemini-autopilot-badge');
+    const ic = document.getElementById('gemini-autopilot-icon');
     const isAct = active();
-    if (fb) fb.textContent = isAct ? `▶ ${shortConn()}` : '▶ ON';
+    if (ic) ic.src = /2\b/.test(detectActiveConnector()) ? MCP_N2_PNG_URI : MCP_N1_PNG_URI;
+    if (fb) {
+      fb.textContent = isAct ? `▶ ${shortConn()}` : '▶ ON';
+      fb.style.background = isAct ? '#1D4ED8' : '#BE123C';
+      fb.style.borderColor = isAct ? '#1E40AF' : '#9F1239';
+      fb.style.color = '#FFFFFF';
+    }
+    let fullText = '';
     if (bg) {
       bg.style.background = isAct ? '#EEF4FF' : '#FFF1F2';
       bg.style.color = isAct ? '#1E3A8A' : '#9F1239';
@@ -6541,8 +6585,8 @@
       const schedHint = ns && Number.isFinite(ns.inSec)
         ? ` · Next schedule "${ns.title || ns.id}" in ${ns.inSec < 60 ? ns.inSec + 's' : (ns.inSec < 3600 ? Math.ceil(ns.inSec / 60) + 'm' : (ns.inSec / 3600).toFixed(1) + 'h')}`
         : '';
-      const fullText = reason || `${isAct ? 'Active' : 'Paused'} (${approvedCount} approved, ${proceededCount} proceeded)${schedHint}`;
-      bg.title = `Auto-Pilot: ${fullText} — Drag to move, click to pause/resume`;
+      fullText = reason || `${isAct ? 'Active' : 'Paused'} (${approvedCount} approved, ${proceededCount} proceeded)${schedHint}`;
+      bg.title = `Computer MCP (${fullText}) — Click to open controls, click ▶ to Nudge, Shift+Click to Pause/Resume, drag to move`;
     }
     if (st) {
       const ns = isAct ? lastBridgeState?.nextSchedule : null;
@@ -6556,6 +6600,7 @@
         st.textContent = 'AP';
       }
     }
+    syncUnifiedPopoverAutoPilotState(fullText);
   }
 
   function findAllowTarget() {
@@ -8488,7 +8533,7 @@
     let shouldPatch = false;
     for (const m of mutations) {
       const tgt = m.target?.nodeType === Node.ELEMENT_NODE ? m.target : m.target?.parentElement;
-      if (tgt?.closest?.('#gemini-autopilot-badge, .mcp-inline-media-card, .mcp-blank-thinking-banner, .mcp-reconnect-banner')) continue;
+      if (tgt?.closest?.('#gemini-autopilot-badge, .mcp-inline-media-card, .mcp-blank-thinking-banner, .mcp-reconnect-banner, #gemini-autopilot-popover')) continue;
       if (m.addedNodes && m.addedNodes.length) { invalidateCachedDocRoots(); shouldPatch = true; observerPendingAdded = true; break; }
       if (m.type === 'attributes' && m.target && m.target.tagName === 'IMG') {
         const s = m.target.getAttribute('src') || '';
@@ -8621,7 +8666,8 @@
     mcpBlankThinkingGuard: 2,
     mcpIsolationGuard: 3,
     mcpAnnotationGuard: 1,
-    mcpSchedulerGuard: 1
+    mcpSchedulerGuard: 1,
+    mcpUnifiedControlGuard: 1
   };
   window._geminiAutoPilotController = controller;
   window._geminiAutoPilotInterval = setInterval(loop, isFixture ? 1000 : 800);
@@ -8812,8 +8858,7 @@
     return { ok: false, error: 'unknown_sandbox_rpc_action' };
   }
 
-  // --- GLB v0.0.2 In-Page Shadow DOM Control Pill (Workspace Bind, Safety Mode, Live Steer & 1-Click Undo) ---
-  let glbPillRefs = null;
+  // --- Unified Bottom-Right Control Popover (Anchored to #gemini-autopilot-badge: Auto-Pilot, Workspace Bind, Safety Mode, Live Steer & 1-Click Undo) ---
   function getAccountPrefixFromUrl() {
     const m = String(location.href || '').match(/^https:\/\/gemini\.google\.com(\/u\/\d+)\//i);
     return m ? m[1] : '/u/0';
@@ -8821,48 +8866,176 @@
   function getGuiOriginFromNudge() {
     try { return new URL(NUDGE_URL).origin; } catch { return 'http://127.0.0.1:8788'; }
   }
-  function ensureGlbShadowControlPill() {
-    if (glbPillRefs || typeof document === 'undefined' || !document.body || isFixture) return glbPillRefs;
+  function positionUnifiedControlPopover() {
+    const refs = unifiedPopoverRefs;
+    const bg = document.getElementById('gemini-autopilot-badge');
+    if (!refs || !bg) return;
+    const r = bg.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const panelW = 316;
+    const panelH = 212;
+    const placeLeft = (r.left - panelW - 10) >= 8 || r.left >= (vw - r.right);
+    if (placeLeft) {
+      const rightPx = Math.max(8, Math.min(vw - panelW - 8, Math.round(vw - r.left + 8)));
+      refs.host.style.right = `${rightPx}px`;
+      refs.host.style.left = 'auto';
+    } else {
+      const leftPx = Math.max(8, Math.min(vw - panelW - 8, Math.round(r.right + 8)));
+      refs.host.style.left = `${leftPx}px`;
+      refs.host.style.right = 'auto';
+    }
+    if (r.top + (r.height / 2) > vh * 0.5) {
+      const bottomPx = Math.max(8, Math.min(vh - panelH - 8, Math.round(vh - r.bottom)));
+      refs.host.style.bottom = `${bottomPx}px`;
+      refs.host.style.top = 'auto';
+    } else {
+      const topPx = Math.max(8, Math.min(vh - panelH - 8, Math.round(r.top)));
+      refs.host.style.top = `${topPx}px`;
+      refs.host.style.bottom = 'auto';
+    }
+  }
+  function syncUnifiedPopoverAutoPilotState(statusSummary) {
+    const refs = unifiedPopoverRefs;
+    if (!refs) return;
+    let isAct = true;
+    try { isAct = active(); } catch {}
+    if (refs.apToggleBtn) {
+      refs.apToggleBtn.textContent = isAct ? '⏸ Pause' : '▶ Resume';
+      refs.apToggleBtn.setAttribute('aria-pressed', isAct ? 'false' : 'true');
+    }
+    if (refs.apMeta) {
+      refs.apMeta.textContent = statusSummary || `${isAct ? 'Auto-Pilot ON' : 'Auto-Pilot Paused'} · ${approvedCount} ok · ${proceededCount} nudged`;
+    }
+  }
+  function setUnifiedControlPopoverOpen(nextOpen) {
+    const refs = ensureUnifiedControlPopover();
+    if (!refs) return;
+    unifiedPopoverOpen = Boolean(nextOpen);
+    refs.host.style.display = unifiedPopoverOpen ? 'block' : 'none';
+    const bg = document.getElementById('gemini-autopilot-badge');
+    if (bg) bg.setAttribute('aria-expanded', unifiedPopoverOpen ? 'true' : 'false');
+    if (unifiedPopoverOpen) {
+      positionUnifiedControlPopover();
+      syncUnifiedPopoverAutoPilotState();
+    }
+  }
+  function toggleUnifiedControlPopover() {
+    setUnifiedControlPopoverOpen(!unifiedPopoverOpen);
+  }
+  function ensureUnifiedControlPopover() {
+    if (unifiedPopoverRefs || typeof document === 'undefined' || !document.body || isFixture) return unifiedPopoverRefs;
+    document.getElementById('glb-tm-shadow-host')?.remove();
+    document.getElementById('gemini-autopilot-popover')?.remove();
     const host = document.createElement('div');
-    host.id = 'glb-tm-shadow-host';
-    host.style.cssText = 'position:fixed;right:16px;bottom:14px;z-index:2147483640;contain:layout paint;font-family:system-ui,-apple-system,sans-serif;';
+    if (!host || typeof host.attachShadow !== 'function') return null;
+    host.id = 'gemini-autopilot-popover';
+    host.setAttribute('role', 'dialog');
+    host.setAttribute('aria-label', 'Computer MCP Control Panel');
+    host.style.cssText = 'display:none;position:fixed;right:72px;bottom:14px;z-index:2147483640;contain:layout paint;font-family:system-ui,-apple-system,sans-serif;';
     const shadow = host.attachShadow({ mode: 'open' });
-    shadow.innerHTML = [
-      '<style>',
-      ':host{all:initial;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#ffffff;}',
-      '.wrap{background:#111827;color:#ffffff;border:1px solid #374151;border-radius:14px;box-shadow:0 8px 24px rgba(0,0,0,.42);padding:6px 10px;font-size:12px;min-width:210px;max-width:340px;}',
-      '.bar{display:flex;align-items:center;gap:6px;justify-content:space-between;}',
-      '.dot{width:8px;height:8px;border-radius:50%;background:#10b981;flex:none;}',
-      '.lbl{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:155px;color:#ffffff;}',
-      'button{cursor:pointer;border:1px solid #4b5563;border-radius:8px;padding:3px 8px;font-size:11px;font-weight:600;background:#1f2937;color:#ffffff;}',
-      'button:hover{background:#374151;}',
-      'button.undo{background:#991b1b;border-color:#dc2626;color:#ffffff;}',
-      'button.undo:hover{background:#b91c1c;}',
-      'button.primary{background:#0f766e;border-color:#14b8a6;color:#ffffff;}',
-      '.drawer{display:none;margin-top:8px;padding-top:8px;border-top:1px solid #374151;flex-direction:column;gap:6px;}',
-      '.drawer.open{display:flex;}',
-      '.row{display:flex;gap:6px;align-items:center;}',
-      'select,input{background:#ffffff;color:#000000;border:1px solid #9ca3af;border-radius:6px;padding:3px 6px;font-size:11px;flex:1;min-width:0;}',
-      '.msg{font-size:11px;color:#d1fae5;min-height:14px;word-break:break-word;}',
-      '</style>',
-      '<div class="wrap">',
-      '  <div class="bar">',
-      '    <span class="dot" id="dot"></span>',
-      '    <span class="lbl" id="lbl">GLB · mcp · inherit</span>',
-      '    <button class="undo" id="undoBtn" title="Conversation-safe 1-Click Undo (preserves concurrent chats)">Undo</button>',
-      '    <button id="togBtn" title="Toggle Shared Project, Safety Mode & Live Steer">▾</button>',
-      '  </div>',
-      '  <div class="drawer" id="drawer">',
-      '    <div class="row"><select id="wsSel" title="Shared Project Binding (many-to-one)"></select><select id="modeSel" title="Per-Chat Safety Mode"><option value="inherit">inherit</option><option value="read_only">read_only</option><option value="ask">ask</option><option value="paused">paused</option></select><button class="primary" id="bindBtn">Bind</button></div>',
-      '    <div class="row"><input id="steerInp" placeholder="Mid-turn steer note..." maxlength="500"/><select id="scopeSel" style="max-width:86px"><option value="conversation">This Chat</option><option value="workspace">Shared Proj</option></select><button class="primary" id="steerBtn">Steer</button></div>',
-      '    <div class="row"><button id="rebindBtn" title="Rebind session after temporary Quick-Tunnel restart">Rebind Tunnel</button><span class="msg" id="msg"></span></div>',
-      '  </div>',
-      '</div>'
-    ].join('');
+    const mk = (tag, props = {}, children = []) => {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(props)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'textContent') node.textContent = v;
+        else if (k === 'style') node.style.cssText = v;
+        else if (k.startsWith('aria-') || k === 'for' || k === 'role' || k === 'maxlength' || k === 'placeholder') node.setAttribute(k, String(v));
+        else node[k] = v;
+      }
+      for (const ch of children) {
+        if (ch) node.appendChild(ch);
+      }
+      return node;
+    };
+    const styleNode = mk('style', {
+      textContent: [
+        ':host{all:initial;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#f8fafc;}',
+        '.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}',
+        '.wrap{background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:12px;box-shadow:0 12px 28px rgba(2,6,23,.48);padding:10px 12px;font-size:12px;width:308px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;}',
+        '.bar{display:flex;align-items:center;gap:6px;justify-content:space-between;}',
+        '.title-grp{display:flex;align-items:center;gap:6px;min-width:0;flex:1;}',
+        '.dot{width:8px;height:8px;border-radius:50%;background:#10b981;flex:none;}',
+        '.lbl{font-weight:700;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#f8fafc;}',
+        '.ap-strip{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 8px;background:#1e293b;border:1px solid #334155;border-radius:8px;}',
+        '.ap-meta{font-size:11.5px;color:#cbd5e1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0;font-variant-numeric:tabular-nums;}',
+        '.sec{display:flex;flex-direction:column;gap:6px;padding-top:6px;border-top:1px solid #1e293b;}',
+        '.row{display:flex;gap:6px;align-items:center;}',
+        'button{cursor:pointer;border:1px solid #475569;border-radius:7px;padding:4px 9px;font-size:11.5px;font-weight:600;background:#1e293b;color:#f8fafc;line-height:1.25;transition:background-color 150ms cubic-bezier(0.16,1,0.3,1),border-color 150ms cubic-bezier(0.16,1,0.3,1);}',
+        'button:hover{background:#334155;}',
+        'button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #60a5fa;outline-offset:1px;}',
+        'button.primary{background:#1D4ED8;border-color:#1E40AF;color:#FFFFFF;text-shadow:0 1px 2px rgba(15,23,42,0.45);}',
+        'button.primary:hover{background:#1E40AF;}',
+        'button.undo{background:#B91C1C;border-color:#DC2626;color:#FFFFFF;text-shadow:0 1px 2px rgba(15,23,42,0.45);}',
+        'button.undo:hover{background:#991B1B;}',
+        'button.ghost{padding:3px 7px;background:transparent;border-color:#334155;color:#cbd5e1;}',
+        'button.ghost:hover{background:#1e293b;color:#ffffff;}',
+        'select,input{background:#f8fafc;color:#0f172a;border:1px solid #94a3b8;border-radius:6px;padding:4px 6px;font-size:11.5px;flex:1;min-width:0;line-height:1.25;}',
+        '.foot{display:flex;gap:6px;align-items:center;justify-content:space-between;padding-top:4px;border-top:1px solid #1e293b;}',
+        '.msg{font-size:11px;color:#93c5fd;min-height:14px;word-break:break-word;flex:1;text-align:right;}'
+      ].join('')
+    });
+
+    const dot = mk('span', { className: 'dot', id: 'dot' });
+    const lbl = mk('span', { className: 'lbl', id: 'lbl', textContent: 'MCP · mcp · inherit' });
+    const undoBtn = mk('button', { type: 'button', className: 'undo', id: 'undoBtn', 'aria-label': 'Undo latest conversation turn', title: 'Conversation-safe 1-Click Undo (preserves concurrent chats)', textContent: 'Undo' });
+    const closeBtn = mk('button', { type: 'button', className: 'ghost', id: 'closeBtn', 'aria-label': 'Close control panel', title: 'Close panel (Esc)', textContent: '✕' });
+    const bar = mk('div', { className: 'bar' }, [mk('div', { className: 'title-grp' }, [dot, lbl]), undoBtn, closeBtn]);
+
+    const apMeta = mk('span', { className: 'ap-meta', id: 'apMeta', textContent: 'Auto-Pilot ON' });
+    const apToggleBtn = mk('button', { type: 'button', id: 'apToggleBtn', 'aria-label': 'Pause or resume Auto-Pilot', textContent: '⏸ Pause' });
+    const nudgeBtn = mk('button', { type: 'button', className: 'primary', id: 'nudgeBtn', 'aria-label': 'Approve waiting card or nudge', textContent: 'Nudge' });
+    const apStrip = mk('div', { className: 'ap-strip' }, [apMeta, apToggleBtn, nudgeBtn]);
+
+    const wsSel = mk('select', { id: 'wsSel', 'aria-label': 'Shared Project Workspace', title: 'Shared Project Binding (many-to-one)' });
+    const modeSel = mk('select', { id: 'modeSel', 'aria-label': 'Per-Chat Safety Mode', title: 'Per-Chat Safety Mode' }, [
+      mk('option', { value: 'inherit', textContent: 'inherit' }),
+      mk('option', { value: 'read_only', textContent: 'read_only' }),
+      mk('option', { value: 'ask', textContent: 'ask' }),
+      mk('option', { value: 'paused', textContent: 'paused' })
+    ]);
+    const bindBtn = mk('button', { type: 'button', className: 'primary', id: 'bindBtn', textContent: 'Bind' });
+    const rowBind = mk('div', { className: 'row' }, [
+      mk('label', { className: 'sr-only', for: 'wsSel', textContent: 'Shared Project Workspace' }),
+      wsSel,
+      mk('label', { className: 'sr-only', for: 'modeSel', textContent: 'Per-Chat Safety Mode' }),
+      modeSel,
+      bindBtn
+    ]);
+
+    const steerInp = mk('input', { id: 'steerInp', 'aria-label': 'Mid-turn steer note', placeholder: 'Mid-turn steer note...', maxlength: '500' });
+    const scopeSel = mk('select', { id: 'scopeSel', 'aria-label': 'Steer target scope', style: 'max-width:90px' }, [
+      mk('option', { value: 'conversation', textContent: 'This Chat' }),
+      mk('option', { value: 'workspace', textContent: 'Shared Proj' })
+    ]);
+    const steerBtn = mk('button', { type: 'button', className: 'primary', id: 'steerBtn', textContent: 'Steer' });
+    const rowSteer = mk('div', { className: 'row' }, [
+      mk('label', { className: 'sr-only', for: 'steerInp', textContent: 'Mid-turn steer note' }),
+      steerInp,
+      mk('label', { className: 'sr-only', for: 'scopeSel', textContent: 'Steer target scope' }),
+      scopeSel,
+      steerBtn
+    ]);
+
+    const sec = mk('div', { className: 'sec' }, [rowBind, rowSteer]);
+    const rebindBtn = mk('button', { type: 'button', id: 'rebindBtn', title: 'Rebind session after temporary Quick-Tunnel restart', textContent: 'Rebind Tunnel' });
+    const msg = mk('span', { className: 'msg', id: 'msg', role: 'status', 'aria-live': 'polite' });
+    const foot = mk('div', { className: 'foot' }, [rebindBtn, msg]);
+
+    const wrap = mk('div', { className: 'wrap' }, [bar, apStrip, sec, foot]);
+    shadow.appendChild(styleNode);
+    shadow.appendChild(wrap);
     document.body.appendChild(host);
-    const q = (id) => shadow.getElementById(id);
-    const refs = { host, shadow, dot: q('dot'), lbl: q('lbl'), undoBtn: q('undoBtn'), togBtn: q('togBtn'), drawer: q('drawer'), wsSel: q('wsSel'), modeSel: q('modeSel'), bindBtn: q('bindBtn'), steerInp: q('steerInp'), scopeSel: q('scopeSel'), steerBtn: q('steerBtn'), rebindBtn: q('rebindBtn'), msg: q('msg') };
-    const setMsg = (txt) => { refs.msg.textContent = String(txt || '').slice(0, 110); };
+    const refs = {
+      host, shadow,
+      dot, lbl,
+      undoBtn, closeBtn,
+      apMeta, apToggleBtn, nudgeBtn,
+      wsSel, modeSel, bindBtn,
+      steerInp, scopeSel, steerBtn,
+      rebindBtn, msg
+    };
+    const setMsg = (txt) => { if (refs.msg) refs.msg.textContent = String(txt || '').slice(0, 110); };
     const postPill = async (p, body) => {
       const guiOrigin = getGuiOriginFromNudge();
       if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
@@ -8883,7 +9056,20 @@
       });
       return await r.json();
     };
-    refs.togBtn.addEventListener('click', () => { refs.drawer.classList.toggle('open'); });
+    refs.closeBtn.addEventListener('click', () => setUnifiedControlPopoverOpen(false));
+    refs.apToggleBtn.addEventListener('click', () => {
+      if (active()) {
+        stop('Paused from control panel', false);
+        setMsg('Auto-Pilot paused');
+      } else {
+        resume('Resumed from control panel');
+        setMsg('Auto-Pilot active');
+      }
+    });
+    refs.nudgeBtn.addEventListener('click', () => {
+      triggerManualForceNudge();
+      setMsg('Triggered Allow / Proceed check');
+    });
     refs.bindBtn.addEventListener('click', async () => {
       const convId = getConversationId(location.href);
       if (!convId || convId === 'root') { setMsg('Open a chat turn first'); return; }
@@ -8892,20 +9078,33 @@
         setMsg(out.ok ? `Bound -> ${out.binding.workspace} (${out.binding.mode})` : (out.error || 'Bind failed'));
       } catch (e) { setMsg(e.message); }
     });
-    refs.steerBtn.addEventListener('click', async () => {
+    const submitSteer = async () => {
       const text = refs.steerInp.value.trim();
       if (!text) return;
       try {
         const out = await postPill('/api/autopilot/steer', { text, scope: refs.scopeSel.value, conversationId: getConversationId(location.href), account: getAccountPrefixFromUrl(), workspace: refs.wsSel.value });
         if (out.ok) { refs.steerInp.value = ''; setMsg('Queued for next tool turn'); } else setMsg(out.error || 'Steer failed');
       } catch (e) { setMsg(e.message); }
+    };
+    refs.steerBtn.addEventListener('click', submitSteer);
+    refs.steerInp.addEventListener('keydown', (ev) => {
+      ev.stopPropagation();
+      if (ev.key === 'Escape') {
+        setUnifiedControlPopoverOpen(false);
+        return;
+      }
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        void submitSteer();
+      }
     });
+    refs.steerInp.addEventListener('keyup', (ev) => ev.stopPropagation());
+    refs.steerInp.addEventListener('input', (ev) => ev.stopPropagation());
     refs.undoBtn.addEventListener('click', async () => {
       const convId = getConversationId(location.href);
       try {
         const out = await postPill('/api/autopilot/undo', { conversationId: convId === 'root' ? '' : convId, account: getAccountPrefixFromUrl(), workspace: refs.wsSel.value || '', mode: 'conversation_safe' });
         setMsg(out.ok ? `Undid ${out.undoneTurnId} (${(out.restored || []).length + (out.trashed || []).length} file(s))` : (out.error || 'Nothing to undo'));
-        refs.drawer.classList.add('open');
       } catch (e) { setMsg(e.message); }
     });
     refs.rebindBtn.addEventListener('click', async () => {
@@ -8914,18 +9113,49 @@
         setMsg(out.ok ? `Rebound (${out.reboundCount}) -> ${out.activeOrigin || 'active'}` : (out.error || 'Rebind failed'));
       } catch (e) { setMsg(e.message); }
     });
-    glbPillRefs = refs;
+    const onDocKeydown = (ev) => {
+      if (unifiedPopoverOpen && ev.key === 'Escape') setUnifiedControlPopoverOpen(false);
+    };
+    const onDocPointerdown = (ev) => {
+      if (!unifiedPopoverOpen) return;
+      const t = ev.target;
+      const evPath = typeof ev.composedPath === 'function' ? ev.composedPath() : [];
+      if (t === host || t === badge || badge.contains?.(t) || host.contains?.(t) || evPath.includes(host) || evPath.includes(badge)) return;
+      setUnifiedControlPopoverOpen(false);
+    };
+    const onWinResize = () => {
+      if (unifiedPopoverOpen) positionUnifiedControlPopover();
+    };
+    document.addEventListener('keydown', onDocKeydown);
+    document.addEventListener('pointerdown', onDocPointerdown);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', onWinResize);
+    }
+    refs.cleanup = () => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('keydown', onDocKeydown);
+        document.removeEventListener('pointerdown', onDocPointerdown);
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener('resize', onWinResize);
+      }
+    };
+    unifiedPopoverRefs = refs;
+    syncUnifiedPopoverAutoPilotState();
     return refs;
   }
 
   function syncGlbShadowControlPill(data) {
-    const refs = ensureGlbShadowControlPill();
+    const refs = ensureUnifiedControlPopover();
     if (!refs || !data) return;
     const roots = data.workspaceRoots && typeof data.workspaceRoots === 'object' ? Object.keys(data.workspaceRoots) : [data.activeWorkspace || 'mcp'];
     const curOpts = Array.from(refs.wsSel.options).map((o) => o.value).join(',');
     if (curOpts !== roots.join(',')) {
       const prev = refs.wsSel.value;
-      refs.wsSel.innerHTML = '';
+      if (typeof refs.wsSel.replaceChildren === 'function') refs.wsSel.replaceChildren();
+      else {
+        while (refs.wsSel.firstChild) refs.wsSel.removeChild(refs.wsSel.firstChild);
+      }
       for (const k of roots) {
         const opt = document.createElement('option');
         opt.value = k;
@@ -8941,11 +9171,16 @@
       if (roots.includes(effWs)) refs.wsSel.value = effWs;
       refs.modeSel.value = effMode;
     }
-    refs.lbl.textContent = `GLB · ${effWs} · ${effMode}`;
-    refs.dot.style.background = effMode === 'paused' ? '#f59e0b' : (effMode === 'read_only' ? '#38bdf8' : '#10b981');
+    refs.lbl.textContent = `MCP ${shortConn()} · ${effWs} · ${effMode}`;
+    const dotColor = effMode === 'paused' ? '#f59e0b' : (effMode === 'read_only' ? '#38bdf8' : (effMode === 'ask' ? '#eab308' : '#10b981'));
+    refs.dot.style.background = dotColor;
+    const badgeDot = document.getElementById('gemini-autopilot-mode-dot');
+    if (badgeDot) badgeDot.style.background = dotColor;
     if (data.latestUndoableTurn?.turnId) {
       refs.undoBtn.title = `Undo ${data.latestUndoableTurn.turnId}: ${data.latestUndoableTurn.summary || ''}`;
     }
+    syncUnifiedPopoverAutoPilotState();
   }
 
+  if (!isFixture) ensureUnifiedControlPopover();
 })();

@@ -946,7 +946,9 @@ chrome.runtime.onStartup?.addListener(() => {
 // === MV3 Long-Task Scheduler Wake & Closed/Discarded Tab Auto-Resurrection ===
 const SCHEDULE_ALARM_NAME = 'mcp-scheduler-wake';
 const MEMORY_GUARD_ALARM_NAME = 'mcp-memory-guard';
+const MAX_AUTO_OPEN_ATTEMPTS_PER_RUN = 2;
 const autoOpenedScheduleTabs = new Map(); // convKey -> timestamp
+const autoOpenAttemptsByRun = new Map(); // runKey -> attempts
 const discardedTabReloads = new Map(); // tabId -> timestamp
 const newlyOpenedScheduleTabIds = new Set();
 let scheduleSuperviseInFlight = false;
@@ -1077,7 +1079,7 @@ async function superviseScheduledWakeups() {
       const establishedTabs = openTabs.filter(t => isEstablishedUrl(t.url));
       let matchedTab = null;
       if (targetConv) {
-        matchedTab = establishedTabs.find(t => typeof t.url === 'string' && t.url.includes(`/app/${targetConv}`));
+        matchedTab = establishedTabs.find(t => typeof t.url === 'string' && (t.url.includes(`/app/${targetConv}`) || t.url.includes(`/gem/${targetConv}`)));
       } else if (establishedTabs.length > 0) {
         matchedTab = establishedTabs.find(t => t.active) || establishedTabs[0];
       }
@@ -1106,12 +1108,23 @@ async function superviseScheduledWakeups() {
         }
       } else if (run.autoOpenTab !== false && /^https:\/\/gemini\.google\.com\/(?:u\/\d+\/)?(?:app|gem)\/[a-zA-Z0-9_-]+/.test(targetUrl) && chrome.tabs?.create) {
         const key = targetConv || targetUrl;
+        const runKey = String(run.runId || key);
+        const attempts = autoOpenAttemptsByRun.get(runKey) || 0;
         const lastOpen = autoOpenedScheduleTabs.get(key) || 0;
-        if (nowTs - lastOpen >= 90000) {
+        if (attempts < MAX_AUTO_OPEN_ATTEMPTS_PER_RUN && nowTs - lastOpen >= 90000) {
           autoOpenedScheduleTabs.set(key, nowTs);
+          autoOpenAttemptsByRun.set(runKey, attempts + 1);
+          if (autoOpenAttemptsByRun.size > 256) autoOpenAttemptsByRun.delete(autoOpenAttemptsByRun.keys().next().value);
           persistSessionState();
+          let openUrl = targetUrl;
+          if (/^https:\/\/gemini\.google\.com\/(?:app|gem)\//.test(openUrl)) {
+            const refTab = (openTabs.find(t => t.active && typeof t.url === 'string' && /\/u\/\d+\//.test(t.url))
+              || openTabs.find(t => typeof t.url === 'string' && /\/u\/\d+\//.test(t.url)));
+            const acct = refTab?.url?.match(/(\/u\/\d+)\//)?.[1] || '';
+            if (acct) openUrl = openUrl.replace(/^https:\/\/gemini\.google\.com\//, `https://gemini.google.com${acct}/`);
+          }
           try {
-            const created = await chrome.tabs.create({ url: targetUrl, active: false });
+            const created = await chrome.tabs.create({ url: openUrl, active: false });
             if (created?.id) newlyOpenedScheduleTabIds.add(created.id);
           } catch {}
         }
