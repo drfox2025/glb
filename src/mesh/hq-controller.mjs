@@ -83,8 +83,10 @@ const MEDIA_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp|mp4|webm|mov|mp3|wav|ogg|m4a
 const SYSTEM_WS_SET = new Set(['mcp', 'dsh']);
 
 const pendingTabCommands = new Map(); // tabKey -> { id, action, targetTabId, chromeTabId, chromeWinId, url, createdAt }
-let peerSnapshotCache = { at: 0, data: null, refreshing: false };
-let peer3SnapshotCache = { at: 0, data: null, refreshing: false };
+const PEER_OFFLINE_THRESHOLD = 3;
+const PEER_STALE_MAX_MS = 5 * 60 * 1000;
+let peerSnapshotCache = { at: 0, data: null, lastGood: null, lastGoodAt: 0, consecutiveFailures: 0, refreshing: false };
+let peer3SnapshotCache = { at: 0, data: null, lastGood: null, lastGoodAt: 0, consecutiveFailures: 0, refreshing: false };
 let winListCache = { at: 0, data: null };
 
 function formatBytesShort(bytes) {
@@ -110,16 +112,34 @@ function loadCodenameState() {
   return { entries: {} };
 }
 
+let lastSavedCodenameEntriesJson = null;
+const localDirMetaCache = new Map();
+const LOCAL_DIR_META_TTL_MS = 30_000;
+
 function saveCodenameState(state) {
   try {
+    const entriesJson = JSON.stringify(state?.entries || {});
+    if (!process.env.NODE_TEST_CONTEXT && lastSavedCodenameEntriesJson === entriesJson) {
+      return;
+    }
     fs.mkdirSync(HQ_STATE_DIR, { recursive: true });
     const tmp = `${CODENAME_REGISTRY_FILE}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + '\n', 'utf8');
     fs.renameSync(tmp, CODENAME_REGISTRY_FILE);
+    lastSavedCodenameEntriesJson = entriesJson;
   } catch {}
 }
 
+function getCachedLocalDirMeta(dirPath) {
+  if (process.env.NODE_TEST_CONTEXT) return null;
+  const hit = localDirMetaCache.get(dirPath);
+  if (hit && (Date.now() - hit.at) < LOCAL_DIR_META_TTL_MS) return hit;
+  return null;
+}
+
 function readDirCreationMs(dirPath) {
+  const cached = getCachedLocalDirMeta(dirPath);
+  if (cached) return cached.createdAtMs;
   try {
     const st = fs.statSync(dirPath);
     const candidates = [st.birthtimeMs, st.ctimeMs, st.mtimeMs].filter((v) => Number.isFinite(v) && v > 946684800000);
@@ -134,6 +154,8 @@ const IGNORED_ACTIVITY_ENTRIES = new Set([
 ]);
 
 export function readDirLastActivityMs(dirPath) {
+  const cached = getCachedLocalDirMeta(dirPath);
+  if (cached) return cached.lastActivityMs;
   let latestUser = 0;
   try {
     const entries = fs.readdirSync(dirPath, { withFileTypes: true });
@@ -154,14 +176,64 @@ export function readDirLastActivityMs(dirPath) {
   return null;
 }
 
+export async function warmLocalWorkspaceMetaAsync(wsMap = {}) {
+  const meta = {};
+  for (const [wsKey, rawDir] of Object.entries(wsMap || {})) {
+    const dirStr = typeof rawDir === 'string' ? rawDir.trim() : (rawDir?.root ? String(rawDir.root).trim() : '');
+    if (!dirStr) continue;
+    const cached = getCachedLocalDirMeta(dirStr);
+    if (cached) {
+      meta[wsKey] = { path: dirStr, existsOnDisk: cached.existsOnDisk, createdAtMs: cached.createdAtMs, lastActivityMs: cached.lastActivityMs };
+      continue;
+    }
+    let existsOnDisk = false;
+    let createdAtMs = null;
+    let lastActivityMs = null;
+    try {
+      const st = await fsp.stat(dirStr);
+      existsOnDisk = true;
+      const candidates = [st.birthtimeMs, st.ctimeMs, st.mtimeMs].filter((v) => Number.isFinite(v) && v > 946684800000);
+      if (candidates.length > 0) createdAtMs = Math.min(...candidates);
+      let latestUser = 0;
+      try {
+        const entries = await fsp.readdir(dirStr, { withFileTypes: true });
+        let scanned = 0;
+        for (const ent of entries) {
+          const low = ent.name.toLowerCase();
+          if (IGNORED_ACTIVITY_ENTRIES.has(low) || low.startsWith('.mcp')) continue;
+          try {
+            const est = await fsp.stat(path.join(dirStr, ent.name));
+            if (Number.isFinite(est.mtimeMs) && est.mtimeMs > latestUser) latestUser = est.mtimeMs;
+          } catch {}
+          if (++scanned % 24 === 0) await new Promise((r) => setImmediate(r));
+        }
+      } catch {}
+      lastActivityMs = latestUser > 0 ? latestUser : (Number.isFinite(st.mtimeMs) && st.mtimeMs > 946684800000 ? st.mtimeMs : null);
+    } catch {}
+    if (!process.env.NODE_TEST_CONTEXT) {
+      localDirMetaCache.set(dirStr, { at: Date.now(), existsOnDisk, createdAtMs, lastActivityMs });
+    }
+    meta[wsKey] = { path: dirStr, existsOnDisk, createdAtMs, lastActivityMs };
+  }
+  return meta;
+}
+
 export function buildLocalWorkspaceMeta(wsMap = {}) {
   const meta = {};
   for (const [wsKey, rawDir] of Object.entries(wsMap || {})) {
     const dirStr = typeof rawDir === 'string' ? rawDir.trim() : (rawDir?.root ? String(rawDir.root).trim() : '');
     if (!dirStr) continue;
+    const cached = getCachedLocalDirMeta(dirStr);
+    if (cached) {
+      meta[wsKey] = { path: dirStr, existsOnDisk: cached.existsOnDisk, createdAtMs: cached.createdAtMs, lastActivityMs: cached.lastActivityMs };
+      continue;
+    }
     const existsOnDisk = fs.existsSync(dirStr);
     const createdAtMs = existsOnDisk ? readDirCreationMs(dirStr) : null;
     const lastActivityMs = existsOnDisk ? readDirLastActivityMs(dirStr) : null;
+    if (!process.env.NODE_TEST_CONTEXT) {
+      localDirMetaCache.set(dirStr, { at: Date.now(), existsOnDisk, createdAtMs, lastActivityMs });
+    }
     meta[wsKey] = { path: dirStr, existsOnDisk, createdAtMs, lastActivityMs };
   }
   return meta;
@@ -421,9 +493,27 @@ async function fetchPeerSnapshotCached(installDir = __dirname, force = false) {
       workspaces: { ...(healthJson?.workspaces || {}), ...mcpWorkspaces },
       workspaceMeta: peerMetaRes?.workspaceMeta || {}
     };
-    peerSnapshotCache = { at: Date.now(), data: peerData, refreshing: false };
+    if (online) {
+      peerSnapshotCache = { at: Date.now(), data: peerData, lastGood: peerData, lastGoodAt: Date.now(), consecutiveFailures: 0, refreshing: false };
+      return peerData;
+    }
+    const fails = (peerSnapshotCache.consecutiveFailures || 0) + 1;
+    const withinStale = peerSnapshotCache.lastGood && (Date.now() - (peerSnapshotCache.lastGoodAt || 0)) < PEER_STALE_MAX_MS;
+    if (fails < PEER_OFFLINE_THRESHOLD && withinStale) {
+      const degraded = { ...peerSnapshotCache.lastGood, online: true, degraded: true, consecutiveFailures: fails };
+      peerSnapshotCache = { ...peerSnapshotCache, at: Date.now(), data: degraded, consecutiveFailures: fails, refreshing: false };
+      return degraded;
+    }
+    peerSnapshotCache = { ...peerSnapshotCache, at: Date.now(), data: peerData, consecutiveFailures: fails, refreshing: false };
     return peerData;
   } catch {
+    const fails = (peerSnapshotCache.consecutiveFailures || 0) + 1;
+    const withinStale = peerSnapshotCache.lastGood && (Date.now() - (peerSnapshotCache.lastGoodAt || 0)) < PEER_STALE_MAX_MS;
+    if (fails < PEER_OFFLINE_THRESHOLD && withinStale) {
+      const degraded = { ...peerSnapshotCache.lastGood, online: true, degraded: true, consecutiveFailures: fails };
+      peerSnapshotCache = { ...peerSnapshotCache, at: Date.now(), data: degraded, consecutiveFailures: fails, refreshing: false };
+      return degraded;
+    }
     const offline = {
       online: false,
       rttMs: null,
@@ -434,7 +524,7 @@ async function fetchPeerSnapshotCached(installDir = __dirname, force = false) {
       root: p.root || '',
       workspaces: {}
     };
-    peerSnapshotCache = { at: Date.now(), data: offline, refreshing: false };
+    peerSnapshotCache = { ...peerSnapshotCache, at: Date.now(), data: offline, consecutiveFailures: fails, refreshing: false };
     return offline;
   }
 }
@@ -521,9 +611,27 @@ async function fetchPeer3SnapshotCached(installDir = __dirname, force = false) {
       workspaces: healthJson?.workspaces || {},
       workspaceMeta: healthJson?.workspaceMeta || {}
     };
-    peer3SnapshotCache = { at: Date.now(), data: snap, refreshing: false };
+    if (online) {
+      peer3SnapshotCache = { at: Date.now(), data: snap, lastGood: snap, lastGoodAt: Date.now(), consecutiveFailures: 0, refreshing: false };
+      return snap;
+    }
+    const fails3 = (peer3SnapshotCache.consecutiveFailures || 0) + 1;
+    const withinStale3 = peer3SnapshotCache.lastGood && (Date.now() - (peer3SnapshotCache.lastGoodAt || 0)) < PEER_STALE_MAX_MS;
+    if (fails3 < PEER_OFFLINE_THRESHOLD && withinStale3) {
+      const degraded3 = { ...peer3SnapshotCache.lastGood, online: true, degraded: true, consecutiveFailures: fails3 };
+      peer3SnapshotCache = { ...peer3SnapshotCache, at: Date.now(), data: degraded3, consecutiveFailures: fails3, refreshing: false };
+      return degraded3;
+    }
+    peer3SnapshotCache = { ...peer3SnapshotCache, at: Date.now(), data: snap, consecutiveFailures: fails3, refreshing: false };
     return snap;
   } catch {
+    const fails3 = (peer3SnapshotCache.consecutiveFailures || 0) + 1;
+    const withinStale3 = peer3SnapshotCache.lastGood && (Date.now() - (peer3SnapshotCache.lastGoodAt || 0)) < PEER_STALE_MAX_MS;
+    if (fails3 < PEER_OFFLINE_THRESHOLD && withinStale3) {
+      const degraded3 = { ...peer3SnapshotCache.lastGood, online: true, degraded: true, consecutiveFailures: fails3 };
+      peer3SnapshotCache = { ...peer3SnapshotCache, at: Date.now(), data: degraded3, consecutiveFailures: fails3, refreshing: false };
+      return degraded3;
+    }
     const offline = {
       online: false,
       rttMs: null,
@@ -535,7 +643,7 @@ async function fetchPeer3SnapshotCached(installDir = __dirname, force = false) {
       activeWorkspace: 'sample',
       workspaces: {}
     };
-    peer3SnapshotCache = { at: Date.now(), data: offline, refreshing: false };
+    peer3SnapshotCache = { ...peer3SnapshotCache, at: Date.now(), data: offline, consecutiveFailures: fails3, refreshing: false };
     return offline;
   }
 }

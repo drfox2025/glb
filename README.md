@@ -9,7 +9,7 @@
 # Gemini Local Bridge (GLB)
 
 <p align="center">
-  <a href="https://github.com/drfox2025/glb/releases/tag/v0.0.2"><img src="https://img.shields.io/badge/release-v0.0.2-0f766e?style=flat-square" alt="Release v0.0.2"></a>
+  <a href="https://github.com/drfox2025/glb/releases/tag/v0.0.3"><img src="https://img.shields.io/badge/release-v0.0.3-0f766e?style=flat-square" alt="Release v0.0.3"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square&logo=node.js&logoColor=white" alt="Node >=20">
   <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP-2563eb?style=flat-square" alt="MCP Streamable HTTP">
   <img src="https://img.shields.io/badge/extension-Chrome%20%26%20Firefox%20MV3-ea580c?style=flat-square" alt="Chrome & Firefox MV3">
@@ -18,7 +18,7 @@
 
 <p align="center">
   <b><a href="#quick-start-4-steps-to-connect-gemini">Quick Start</a></b> ·
-  <b><a href="#whats-new-in-v002">What's New in v0.0.2</a></b> ·
+  <b><a href="#whats-new-in-v003">What's New in v0.0.3</a></b> ·
   <b><a href="#managing-the-hq-dashboard-http1270018788">HQ Dashboard & CLI</a></b> ·
   <b><a href="#about-this-skeleton--modular-upgrades">Modular Harnesses</a></b> ·
   <b><a href="#-hướng-dẫn-sử-dụng-tiếng-việt">🇻🇳 Tiếng Việt</a></b>
@@ -30,13 +30,23 @@
 
 ---
 
-## What's New in `v0.0.2`
+## What's New in `v0.0.3`
+
+- **Cloud Gemini Long-Task Endurance & `?profile=slim` 9-Tool Schema Diet (`bridge.mjs`, `src/bridge/bridge-bootstrap.mjs`)** — Cuts per-turn MCP tool schema bytes by **`~65%`** on real Cloud Gemini (`User-Agent: Google`) sessions when `?profile=slim` or `X-MCP-Client-Profile: slim` is active (with 1-call `economizer.action = "restore_tools"` expansion), isolates `200 KB / 250 KB` context budgets per conversation (`conv:<id>` / `sess:<key>`) so concurrent chats never bleed handoff banners, auto-writes `.agents/CONTINUATION_BRIEF.md` on compaction for 1-call `workspace_bootstrap({ compact: true })` tab resume, scopes `follow_up` job checks per session/conversation, caps `nativeJobs` persistence at `<= 104` entries, preserves `/u/<n>/` multi-account scheduler wake URLs alongside `plan_continue`, and ships `npm run audit:longtask` (`scripts/long-task-endurance-audit.mjs`).
+- **Closed-Loop Per-Chat Skill Modulator `v3.1` (`src/mesh/smart-planner-catalog.mjs`, `src/ide/ide-subagents.mjs`)** — Replaces static skill pinning with a phase-aware closed-loop modulator (`0–3` focal skills per turn, `3`-turn cold-skill eviction, empirical workspace outcome priors, `< 300 B` delta nudges, and clean zero-prior resets once `TASK_PLAN.md` items are marked `- [x]`).
+- **5-Stage Zero-Dependency Win32 Rust Hybrid Core (`crates/`, `~1.44 MB` Total, Automatic Node Fallbacks)** — Optional zero-crate Rust accelerators for Job Object supervision (`mcp-runner`), multi-threaded Time-Machine NTFS/CAS scanning (`mcp-fs-cas`, `12.6x–14.4x` faster), 4K WIC image forensics & IEEE-754 `f32`-welded `.glb` half-edge manifold auditing (`mcp-media-glb`, `21.8x–32.2x` faster), BM25 + PageRank code indexing (`mcp-code-index`, `32.7x–93.8x` faster), and delta CPU/RAM host guarding (`mcp-host-guard`, `284x–499x` faster).
+- **Reactive 3D Blender Co-Pilot Sidecar (`batch_action.blender_copilot`) & PersonaLoop `v4.0` Offline QA Swarm** — Persistent headless Blender 4.x/5.x JSONL daemon (`~4 ms` warm `bmesh` + `BVHTree` spatial/manifold audit, `1920×1440` 4-view blueprint contact sheets, atomic `.blend` rollback, and `MCP_THERMAL_GUARD_HOSTS` laptop thermal protection) plus 18 offline human-behavior QA personas (`Level 1–4` Officer, Gamer, Artist & UX archetypes across Web/Canvas, Win32, Android & Godot 4).
+
+<details>
+<summary><b>Highlights from <code>v0.0.2</code></b></summary>
 
 - **Unified Bottom-Right Extension Control & Trusted-Types Shadow DOM (`chrome-extension/content.js`, `background.js`)** — Consolidates Auto-Pilot and Time-Machine into **one** `56×58px` draggable bottom-right HUD (`#gemini-autopilot-badge`) + anchored zero-`.innerHTML` Shadow DOM popover (`#gemini-autopilot-popover`, compliant with `gemini.google.com` Trusted Types CSP). Click the badge to open **Project Bind**, **Safety Mode** (`inherit` · `read_only` · `ask` · `paused`), **Mid-Turn Steer** (`This Chat` / `Shared Proj`), **`conversation_safe` 1-Click Undo**, **Rebind Tunnel**, and **Auto-Pilot Pause/Nudge** (`▶` button nudges immediately; `Shift+Click` toggles Pause/Resume; `Esc` or outside click closes cleanly).
 - **Non-Blocking Async 4-Layer Time-Machine Rollback (`src/ide/time-machine.mjs`, `bridge.mjs`)** — Isolated Shadow Git Vault (`.agents/undo.git` with lock-free per-call index) + Same-Volume Binary CAS (`.agents/cas/`, zero `C:` temp-drive exhaustion) + 14-day Soft-Trash Quarantine (`.agents/trash/`) + WAL-safe SQLite backups + event-loop-yielding `beginTimeMachineTurnAsync` (`<250ms` max drift, `mtime+size` ledger cache, concurrent baseline deduplication, and symlink-jailed pre/post target resolution) + automatic `[WORKSPACE ROLLED BACK BY USER]` agent injection.
 - **Multi-Account Shared-Folder Concurrency & `/u/<n>/` Scheduled-Tab Routing (`src/mesh/session-hub.mjs`, `chrome-extension/background.js`)** — Multiple Gemini chats across `/u/0`, `/u/1`, `/u/6` and local IDEs can work **concurrently on the same project folder** (`many-to-one` binding) while scheduled task wakeups preserve the active `/u/<n>/` account prefix and `/app/` or `/gem/` route (`<= 2` auto-open attempts per run).
 - **Host Resource Guard, Freeze Self-Heal & Windows Atomic State Writes (`src/infra/host-resource-guard.mjs`, `mcp-autostart-daemon.mjs`, `src/memory/shared-progress.mjs`)** — Automatic background CPU affinity + `BELOW_NORMAL` priority throttling for local ONNX evaluators, superseded IDE/MCP sidecar reaping, inter-process reconcile locking (`acquireInterProcessLock`), unresponsive child-bridge freeze recovery (`createBridgeFreezeTracker`), active-traffic Funnel RTT protection, 5-minute `rtk` binary cache, and per-file `EPERM`/`EBUSY`/`EACCES` atomic rename retry queues on Windows.
 - **1-Line Bootstrap, Quick-Tunnel `429` Backoff & Cross-Browser MV3** — Zero-prerequisite `bootstrap.ps1` / `bootstrap.sh` installers with deterministic 32-char Chromium Extension ID generation, Firefox MV3 manifest (`chrome-extension/manifest.firefox.json`), and persisted Cloudflare `429` exponential backoff (`1m -> 5m -> 15m -> 30m -> 60m`).
+
+</details>
 
 ---
 
@@ -223,13 +233,12 @@ See [`SETUP.md`](./SETUP.md) for a quick configuration checklist and [`env.examp
 
 > **Lưu ý quan trọng nhất:** Khi chat với Gemini, bạn **bắt buộc phải gắn thẻ MCP** (ví dụ `@Local MCP` hoặc đúng tên connector bạn đã đặt) trong tin nhắn nếu muốn Gemini **đọc, ghi, sửa file hoặc chạy lệnh** tại workspace trên máy tính. Nếu không có thẻ `@...`, Gemini sẽ chỉ trả lời bình thường và **không truy cập** vào máy của bạn.
 
-### 1. Chạy GLB (Phiên bản `v0.0.2`)
+### 1. Chạy GLB (Phiên bản `v0.0.3`)
 
-> **Điểm mới trong `v0.0.2`:**
-> - **Nút điều khiển hợp nhất duy nhất góc dưới bên phải (Trusted-Types Shadow DOM):** Gộp toàn bộ Auto-Pilot và Time-Machine vào **1 nút kéo-thả duy nhất (`56×58px`)** trên `gemini.google.com`. Bấm vào nút để mở bảng điều khiển (`Bind` dự án dùng chung, chế độ an toàn `inherit` / `read_only` / `ask` / `paused`, gửi ghi chú điều hướng giữa lượt `Steer`, `1-Click Undo`, và `Rebind Tunnel`); bấm nút **`▶`** màu xanh để Nudge ngay, hoặc **`Shift+Click`** để Tạm dừng/Tiếp tục nhanh.
-> - **Hoàn tác Time-Machine 4 lớp bất đồng bộ (`beginTimeMachineTurnAsync` + `conversation_safe` Undo):** Không gây nghẽn event-loop trên dự án lớn, khử trùng lặp baseline đồng thời, khóa symlink an toàn, và cho phép nhiều cửa sổ chat trên nhiều tài khoản (`/u/0`, `/u/1`, `/u/6`) làm việc chung trên một thư mục mà khi bấm **Undo** chỉ hoàn tác đúng file của tab đó.
-> - **Bảo vệ tài nguyên máy chủ & độ ổn định Windows (`host-resource-guard.mjs`, `shared-progress.mjs`, `mcp-autostart-daemon.mjs`):** Tự động thu dọn tiến trình MCP sidecar mồ côi khi IDE nạp lại, giới hạn nhân CPU cho tiến trình đánh giá ONNX chạy nền, tự phục hồi khi child bridge treo, định tuyến chuẩn `/u/<n>/` cho tab hẹn giờ, và chống lỗi khóa file `EPERM`/`EBUSY` khi ghi trạng thái trên Windows.
-> - **Cài đặt 1 dòng lệnh & hỗ trợ cả Chrome lẫn Firefox MV3 (`manifest.firefox.json`).**
+> **Điểm mới trong `v0.0.3`:**
+> - **Tối ưu tác vụ chạy dài nhiều giờ trên Cloud Gemini (`?profile=slim` + cô lập ngữ cảnh theo từng tab chat):** Giảm **`~65%`** dung lượng schema công cụ với `?profile=slim` (khôi phục linh hoạt bất kỳ tool nào chỉ với 1 lệnh `restore_tools`), tách riêng bộ đếm ngữ cảnh `200 KB / 250 KB` cho từng cuộc hội thoại (`conv:<id>`) để các tab chạy song song không làm nhiễu cảnh báo của nhau, tự động xuất `.agents/CONTINUATION_BRIEF.md` khi nén ngữ cảnh để chuyển sang tab mới bằng 1 lệnh `workspace_bootstrap({ compact: true })`, cô lập quyền đóng `follow_up` theo phiên, khóa trần `104` background jobs chống lỗi khởi động lại, và bổ sung bộ kiểm thử độ bền `npm run audit:longtask`.
+> - **Bộ điều phối kỹ năng khép kín `Smart-Planner v3.1`:** Tự động chọn `0–3` kỹ năng trọng tâm theo giai đoạn hội thoại, thu hồi kỹ năng nguội sau `3` lượt để giữ gọn prompt, và xóa sạch thiên kiến cũ ngay khi mục trong `TASK_PLAN.md` được đánh dấu hoàn thành `- [x]`.
+> - **Kiến trúc lai Rust 5 tầng không phụ thuộc ngoài (`crates/`, tổng `~1.44 MB`) & Blender 3D Co-Pilot + PersonaLoop `v4.0`:** Tăng tốc quét NTFS/CAS (`12.6x–14.4x`), kiểm định ảnh 4K & lưới `.glb` watertight (`21.8x–32.2x`), chỉ mục mã nguồn BM25/PageRank (`32.7x–93.8x`), giám sát CPU/RAM (`284x–499x`), tích hợp sidecar Blender 3D phản hồi tức thì (`batch_action.blender_copilot`, `~4 ms` warm audit + bản vẽ kỹ thuật 4 góc nhìn `1920×1440`) và 18 agent kiểm thử hành vi người dùng offline `PersonaLoop v4.0` (`v0.0.2` Unified Shadow DOM HUD & 4-Layer Time-Machine vẫn được giữ trọn vẹn).
 
 **Nhanh nhất — Cài đặt tự động bằng 1 dòng lệnh:**
 ```powershell

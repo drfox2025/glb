@@ -1,4 +1,12 @@
 import os from 'node:os';
+import {
+  prewarmRustHostGuardDaemon,
+  shutdownRustHostGuardDaemon,
+  runRustHostSnapshot,
+  runRustHostApply
+} from './rust-host-guard.mjs';
+
+export { prewarmRustHostGuardDaemon, shutdownRustHostGuardDaemon };
 
 /**
  * Computes target logical CPU affinity for background Laya ONNX server (:11435)
@@ -250,15 +258,20 @@ export async function runHostResourceGuard({
     let pyBin = null;
     if (typeof snapshotProvider === 'function') {
       snap = await snapshotProvider();
-    } else if (typeof detectHostPython === 'function' && typeof execFileAsync === 'function') {
-      pyBin = await detectHostPython();
-      const sRes = await execFileAsync(pyBin, ['-P', '-c', SNAPSHOT_PY], 15000);
-      if (!sRes.ok) {
-        return { ok: false, reason, error: sRes.error || sRes.stderr?.trim() || 'snapshot_failed' };
-      }
-      snap = JSON.parse(sRes.stdout.trim() || '{}');
     } else {
-      return { ok: false, reason, error: 'missing_runner' };
+      snap = await runRustHostSnapshot();
+      if (!snap) {
+        if (typeof detectHostPython === 'function' && typeof execFileAsync === 'function') {
+          pyBin = await detectHostPython();
+          const sRes = await execFileAsync(pyBin, ['-P', '-c', SNAPSHOT_PY], 15000);
+          if (!sRes.ok) {
+            return { ok: false, reason, error: sRes.error || sRes.stderr?.trim() || 'snapshot_failed' };
+          }
+          snap = JSON.parse(sRes.stdout.trim() || '{}');
+        } else {
+          return { ok: false, reason, error: 'missing_runner' };
+        }
+      }
     }
 
     const plan = planHostResourceActions(snap);
@@ -271,11 +284,20 @@ export async function runHostResourceGuard({
       return { ok: true, reason, throttledLaya: [], boostedLanguageServers: [], reaped: [], trimmedMb: 0 };
     }
 
-    const aRes = await execFileAsync(pyBin, ['-P', '-c', APPLY_PY, JSON.stringify(plan)], 15000);
-    if (!aRes.ok) {
-      return { ok: false, reason, error: aRes.error || aRes.stderr?.trim() || 'apply_failed' };
+    let applied = await runRustHostApply(plan);
+    if (!applied) {
+      if (!pyBin && typeof detectHostPython === 'function') {
+        pyBin = await detectHostPython();
+      }
+      if (!pyBin || typeof execFileAsync !== 'function') {
+        return { ok: false, reason, error: 'missing_apply_runner' };
+      }
+      const aRes = await execFileAsync(pyBin, ['-P', '-c', APPLY_PY, JSON.stringify(plan)], 15000);
+      if (!aRes.ok) {
+        return { ok: false, reason, error: aRes.error || aRes.stderr?.trim() || 'apply_failed' };
+      }
+      applied = JSON.parse(aRes.stdout.trim() || '{}');
     }
-    const applied = JSON.parse(aRes.stdout.trim() || '{}');
     if (typeof logLine === 'function' && ((applied.reaped?.length || 0) > 0 || (applied.trimmedMb || 0) > 50)) {
       logLine(`[ResourceGuard] reaped=${applied.reaped?.length || 0} trimmedMb=${applied.trimmedMb || 0} laya=${JSON.stringify(applied.throttledLaya || [])}`);
     }

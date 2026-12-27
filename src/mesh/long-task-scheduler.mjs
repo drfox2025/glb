@@ -533,9 +533,13 @@ export function createLongTaskScheduler({
     if (convUrl && !isValidGeminiConversationUrl(convUrl)) {
       throw new Error('conversationUrl must be a https://gemini.google.com/app/<id> or /u/<n>/app/<id> URL');
     }
+    const acctPrefix = (typeof origin.accountPrefix === 'string' && /^\/u\/\d+$/.test(origin.accountPrefix))
+      ? origin.accountPrefix
+      : ((typeof origin.conversationUrl === 'string' && origin.conversationUrl.match(/(\/u\/\d+)\/(?:app|gem)\//)?.[1]) || '');
     if (!convUrl && convId && /^[a-zA-Z0-9_-]{8,64}$/.test(convId)) {
-      const acctPrefix = (typeof origin.accountPrefix === 'string' && /^\/u\/\d+$/.test(origin.accountPrefix)) ? origin.accountPrefix : '';
       convUrl = `https://gemini.google.com${acctPrefix}/app/${convId}`;
+    } else if (convUrl && acctPrefix && /^https:\/\/gemini\.google\.com\/(?:app|gem)\//.test(convUrl)) {
+      convUrl = convUrl.replace(/^https:\/\/gemini\.google\.com\//, `https://gemini.google.com${acctPrefix}/`);
     }
     if (!convId && convUrl) {
       const m = convUrl.match(/\/app\/([a-zA-Z0-9_-]+)/);
@@ -716,11 +720,20 @@ export function createLongTaskScheduler({
     pruneRuns(now());
     const wsFilter = typeof input.workspaceFilter === 'string' ? input.workspaceFilter.trim().toLowerCase() : '';
     const statusFilter = typeof input.statusFilter === 'string' ? input.statusFilter.trim().toLowerCase() : '';
+    const isScheduleDeliverable = (schedId) => {
+      const parent = schedules.get(String(schedId || ''));
+      return !parent || !['paused', 'cancelled', 'expired'].includes(parent.status);
+    };
     const list = [...schedules.values()]
       .filter(s => (!wsFilter || String(s.workspace || '').toLowerCase() === wsFilter) && (!statusFilter || s.status === statusFilter))
       .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-    const pendingRuns = [...dueRuns.values()].filter(r => r.status === 'pending' || r.status === 'leased');
+    const pendingRuns = [...dueRuns.values()].filter(r => (r.status === 'pending' || r.status === 'leased') && isScheduleDeliverable(r.scheduleId));
     return { ok: true, count: list.length, schedules: list, pendingRuns };
+  }
+
+  function isScheduleRunnable(schedId) {
+    const parent = schedules.get(String(schedId || ''));
+    return !parent || !['paused', 'cancelled', 'expired'].includes(parent.status);
   }
 
   function getDueRunsForTab({ convId = '', tabId = '', tabWs = '', serverNow = now() } = {}) {
@@ -734,6 +747,7 @@ export function createLongTaskScheduler({
     const matching = [];
 
     for (const run of dueRuns.values()) {
+      if (!isScheduleRunnable(run.scheduleId)) continue;
       if (run.status !== 'pending' && !(run.status === 'leased' && myClaimer && run.leasedBy === myClaimer)) {
         continue;
       }
@@ -774,21 +788,34 @@ export function createLongTaskScheduler({
   function getDueSummaryForBackground({ serverNow = now() } = {}) {
     pruneRuns(serverNow);
     const due = [...dueRuns.values()]
-      .filter(r => r.status === 'pending' || r.status === 'leased')
-      .map(r => ({
-        runId: r.runId,
-        scheduleId: r.scheduleId,
-        title: r.title,
-        status: r.status,
-        workspace: r.workspace,
-        targetConversationId: r.targetConversationId || '',
-        conversationUrl: r.conversationUrl || '',
-        autoOpenTab: r.autoOpenTab !== false,
-        connectors: r.connectors,
-        enqueuedAt: r.enqueuedAt,
-        leasedBy: r.leasedBy || null,
-        leaseExpiresAt: r.leaseExpiresAt || 0
-      }));
+      .filter(r => (r.status === 'pending' || r.status === 'leased') && isScheduleRunnable(r.scheduleId))
+      .map(r => {
+        let allowOpen = r.autoOpenTab !== false;
+        if (allowOpen) {
+          const prevWindows = Number(r.autoOpenWindows || 0);
+          const lastWindowAt = Number(r.lastAutoOpenWindowAt || 0);
+          if (prevWindows >= 2 && lastWindowAt > 0 && (serverNow - lastWindowAt) >= 85000) {
+            allowOpen = false;
+          } else if (!lastWindowAt || (serverNow - lastWindowAt) >= 85000) {
+            r.autoOpenWindows = prevWindows + 1;
+            r.lastAutoOpenWindowAt = serverNow;
+          }
+        }
+        return {
+          runId: r.runId,
+          scheduleId: r.scheduleId,
+          title: r.title,
+          status: r.status,
+          workspace: r.workspace,
+          targetConversationId: r.targetConversationId || '',
+          conversationUrl: r.conversationUrl || '',
+          autoOpenTab: allowOpen,
+          connectors: r.connectors,
+          enqueuedAt: r.enqueuedAt,
+          leasedBy: r.leasedBy || null,
+          leaseExpiresAt: r.leaseExpiresAt || 0
+        };
+      });
     const activeUpcoming = [...schedules.values()]
       .filter(s => s.status === 'active' && s.nextRunAt)
       .sort((a, b) => a.nextRunAt - b.nextRunAt)

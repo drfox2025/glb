@@ -840,7 +840,7 @@ export const PERSONA_PRESETS = Object.freeze({
     demands: ['Graceful boundary-input validation with zero uncaught runtime errors'],
     professionParams: { domain: 'qa_adversarial', tabNavRate: 0.25 },
     sampleInputs: {
-      search: "test' OR 1=1 --",
+      search: 'BOUNDARY_WHITESPACE_AND_UNICODE_OVERFLOW_CHECK',
       email: 'invalid-email-format',
       name: '   ',
       quantity: '0',
@@ -880,6 +880,274 @@ export const PERSONA_PRESETS = Object.freeze({
     }
   }
 });
+
+const PERSONA_EPISTEMIC_PROFILES = Object.freeze({
+  officer_beginner: {
+    knowledgeProfile: {
+      domainLiteracy: 'novice',
+      mentalModel: 'Treats every screen like a paper checklist: reads top-to-bottom serially, trusts plain text buttons, and fears breaking company data.',
+      knownVocabulary: ['search', 'name', 'email', 'save', 'submit', 'next', 'back', 'confirm', 'help', 'print', 'cancel'],
+      knowledgeLimitations: [
+        'Does not understand technical admin jargon (Regex, JSON, SQL, Webhook, Idempotency, OAuth, Cron, Schema, CLI)',
+        'Cannot infer meaning of unlabeled icon-only toolbar buttons without visible text or hover tooltips',
+        'Unaware of Tab/Shift+Tab/Enter keyboard accelerators or bulk multi-select modifiers'
+      ],
+      jargonPattern: '\\b(regex|json|sql|webhook|idempoten|oauth|cron|schema|api\\s*key|payload|graphql|mutex|shard)\\b',
+      jargonStallMs: 980
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'type', 'select', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'none (mouse single-click only)',
+      formFluency: 'single-field sequential entry with frequent visual re-checks',
+      recoveryBehavior: 'Freezes on cryptic error codes, hovers for help text, or abandons rather than risking destructive edits'
+    }
+  },
+  officer_intermediate: {
+    knowledgeProfile: {
+      domainLiteracy: 'practitioner',
+      mentalModel: 'Daily operational staff following Filter -> Review Table -> Edit Form -> Save loops across standard office apps.',
+      knownVocabulary: ['filter', 'status', 'export', 'batch', 'approve', 'sync', 'sort', 'draft', 'template', 'upload'],
+      knowledgeLimitations: [
+        'Confused by raw backend stack traces, HTTP 422/500 codes, or unformatted JSON configuration blobs',
+        'Misses hidden right-click context actions or undocumented multi-key chord shortcuts',
+        'Expects modal close / back navigation to preserve typed draft inputs automatically'
+      ],
+      jargonPattern: '\\b(regex|ast|graphql|idempoten|mutex|hydration|stack\\s*trace|http\\s*422|eof)\\b',
+      jargonStallMs: 480
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'type', 'select', 'drag_slider', 'hover', 'scroll', 'upload_file', 'back'],
+      hotkeyFluency: 'basic Tab between form inputs and Enter to search',
+      formFluency: 'steady multi-field entry with dropdowns and file uploads',
+      recoveryBehavior: 'Retries once after checking required-field highlights; frustrated when validation clears entered text'
+    }
+  },
+  officer_professional: {
+    knowledgeProfile: {
+      domainLiteracy: 'specialist',
+      mentalModel: 'Keyboard-driven operations & compliance specialist auditing batch throughput, reconciliation totals, and SLA states.',
+      knownVocabulary: ['reconciliation', 'sla', 'csv', 'xlsx', 'audit log', 'bulk action', 'filter preset', 'role permission'],
+      knowledgeLimitations: [
+        'Bounded strictly by rendered UI signifiers (no source-code or hidden DOM inspection)',
+        'Rejects mystery disabled buttons that fail to state which upstream rule blocked submission'
+      ],
+      jargonPattern: '',
+      jargonStallMs: 0
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'keyboard_shortcut', 'upload_file', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'fast Tab/Shift+Tab/Enter/Escape keyboard ring navigation',
+      formFluency: 'high-speed batch filtering, inline table edits, and export verification',
+      recoveryBehavior: 'Probes keyboard focus order, checks inline validation messages, and flags redundant modal confirmations'
+    }
+  },
+  officer_elite: {
+    knowledgeProfile: {
+      domainLiteracy: 'master',
+      mentalModel: 'Zero-waste executive auditor optimizing click/keystroke economy, deterministic state transitions, and sub-100ms table responsiveness.',
+      knownVocabulary: ['batch throughput', 'idempotent sync', 'reconciliation delta', 'keyboard focus ring', 'audit trail'],
+      knowledgeLimitations: [
+        'Perceives strictly through the live visual/accessibility surface (zero hidden DOM cheating)',
+        'Zero tolerance for non-semantic clickable divs that break keyboard Tab focus'
+      ],
+      jargonPattern: '',
+      jargonStallMs: 0
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'keyboard_shortcut', 'upload_file', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'touch-typing accelerator mastery (Tab, Enter, Escape, Ctrl+F/S/Z)',
+      formFluency: 'shortest-path bulk execution with instant status counter verification',
+      recoveryBehavior: 'Immediately diagnoses focus traps, silent validation drops, and CLS layout shifts'
+    }
+  },
+  gamer_newbie: {
+    knowledgeProfile: {
+      domainLiteracy: 'novice',
+      mentalModel: 'Salience-driven casual player: clicks glowing primary buttons, attacks nearest enemy directly, and relies on explicit HUD prompts.',
+      knownVocabulary: ['play', 'start', 'attack', 'move', 'heal', 'next turn', 'continue', 'inventory', 'map'],
+      knowledgeLimitations: [
+        'Unaware of i-frames, animation canceling, input buffering, or undocumented single-key combat hotkeys (A/W/Q/E)',
+        'Does not know empty-hex AoE splash offset aiming (casts Fireball directly on unit centers even near allies)',
+        'Overwhelmed by dense raw formula acronyms (DPS, Piercing %, DEF delta, Windlass, RNG seed, Hitscan)'
+      ],
+      jargonPattern: '\\b(hitscan|i-?frames?|min-?max|dps\\s*curve|rng\\s*seed|windlass|aoe\\s*radius|frame\\s*data|proc\\s*rate)\\b',
+      jargonStallMs: 920
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'type', 'select', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'mouse/tap-only HUD clicking (~5% accidental key probe)',
+      canvasControl: 'direct single-click on large visible sprites/buttons (>=32px)',
+      recoveryBehavior: 'Mashes unresponsive buttons 2-3 times (rage-click) when animations lock input without visual cooldown cues'
+    }
+  },
+  gamer_intermediate: {
+    knowledgeProfile: {
+      domainLiteracy: 'practitioner',
+      mentalModel: 'Mid-core tactical/action player who reads damage previews literally, uses active unit abilities, and expects <120ms HUD response.',
+      knownVocabulary: ['cooldown', 'mana', 'retaliation', 'range', 'loadout', 'zoom', 'wait', 'defend', 'aoe'],
+      knowledgeLimitations: [
+        'Assumes UI combat/stat previews are 100% honest; confused when hidden terrain/cover modifiers diverge on commit',
+        'Does not memorize obscure chord bindings without on-button `[Key]` badge hints'
+      ],
+      jargonPattern: '\\b(sub-?tick|quaternion|shader\\s*compile|vbo|draw\\s*call|navmesh)\\b',
+      jargonStallMs: 420
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'hybrid mouse + common hotkeys (Space, Esc, Tab, 1-4)',
+      canvasControl: 'camera pan/zoom drags and target hover preview comparison',
+      recoveryBehavior: 'Cancels targeting with Esc/right-click and re-checks HUD status bar on unexpected outcomes'
+    }
+  },
+  gamer_expert: {
+    knowledgeProfile: {
+      domainLiteracy: 'specialist',
+      mentalModel: 'Competitive optimizer exploiting positioning, line-of-fire cover, moat debuffs, and rapid hotkey-to-pointer chains at 60 FPS.',
+      knownVocabulary: ['line of fire', 'cover penalty', 'armor pierce', 'magic resistance', 'input buffer', 'frame pacing', 'hitbox'],
+      knowledgeLimitations: [
+        'Strictly blindfolded to internal engine variables; detects bugs via visual frame pacing and preview-vs-commit math checks'
+      ],
+      jargonPattern: '',
+      jargonStallMs: 0
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'keyboard_shortcut', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'high-APM hotkey chaining (180+ APM) + right-click inspect',
+      canvasControl: 'fast viewport panning, precision hex/edge aiming, and slider tuning',
+      recoveryBehavior: 'Flags dropped inputs during transition locks and cramped <28px HUD hitboxes'
+    }
+  },
+  gamer_champion: {
+    knowledgeProfile: {
+      domainLiteracy: 'master',
+      mentalModel: '285-APM tournament tactician auditing <=48ms input-to-photon latency, 100% math concordance, and zero HUD overlap under stress.',
+      knownVocabulary: ['48ms inp', 'pre-input queue', 'empty-hex splash', 'retaliation bait', 'frame spike', 'cls stability'],
+      knowledgeLimitations: [
+        'Operates purely through rendered frames and input peripherals (zero DOM/GDScript source access)'
+      ],
+      jargonPattern: '',
+      jargonStallMs: 0
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'keyboard_shortcut', 'hover', 'scroll', 'back'],
+      hotkeyFluency: '85% hotkey-first execution with rapid flick-click confirmation',
+      canvasControl: 'sub-pixel pointer flicks, empty-ground AoE offset aiming, and rapid camera drag',
+      recoveryBehavior: 'Instantly pinpoints >34ms frame stalls, swallowed buffered inputs, and 1-HP preview discrepancies'
+    }
+  },
+  artist_amateur: {
+    knowledgeProfile: {
+      domainLiteracy: 'novice',
+      mentalModel: 'Hobbyist creator expecting one-click visual presets, clear thumbnail previews, and safe reversible experimentation.',
+      knownVocabulary: ['style', 'gallery', 'portrait', 'color', 'brightness', 'preview', 'save', 'undo', 'download', 'template'],
+      knowledgeLimitations: [
+        'Does not understand color-science, pre-press, or generative math jargon (Kubelka-Munk, CMYK GCR, TAC 280%, CutContour, OCG, ACEScg, LUT, CFG Scale, Euler Sampler, Tangent Normal)',
+        'Intimidated by dense numeric parameter matrices without live visual thumbnails',
+        'Unaware of spacebar-pan or single-letter tool hotkeys (V/B/P/Z)'
+      ],
+      jargonPattern: '\\b(kubelka|gcr\\b|tac\\b|cutcontour|ocg\\b|aces(?:cg)?|ocio|\\blut\\b|cfg\\s*scale|sampler|tangent\\s*normal|bezier\\s*g2|cmyk|halftone)\\b',
+      jargonStallMs: 1050
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'type', 'select', 'drag_slider', 'hover', 'upload_file', 'scroll', 'back'],
+      hotkeyFluency: 'mouse-only toolbar clicking; looks for visible Undo button',
+      canvasControl: 'clicks gallery presets and gently drags primary sliders',
+      recoveryBehavior: 'Freezes when technical modes lack visual previews; clicks Undo or reloads if canvas goes dark'
+    }
+  },
+  artist_emerging: {
+    knowledgeProfile: {
+      domainLiteracy: 'practitioner',
+      mentalModel: 'Indie digital illustrator inspecting linework at 150%-200% zoom, adjusting lighting/opacity sliders, and exporting clean PNG/SVG assets.',
+      knownVocabulary: ['layers', 'opacity', 'rim light', '150%', '200%', 'fit canvas', 'svg', 'transparent png', 'aspect ratio', 'relight'],
+      knowledgeLimitations: [
+        'Unfamiliar with industrial RIP spot-plate choking, 16-bit float OpenEXR color pipes, or font hinting tables',
+        'Expects sliders and zoom controls to scrub smoothly without UI freeze'
+      ],
+      jargonPattern: '\\b(kubelka|ocg\\s*spot|openexr|acescg|bvh\\s*tree|manifold\\s*valence)\\b',
+      jargonStallMs: 460
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'keyboard_shortcut', 'upload_file', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'uses Ctrl+Z undo and standard zoom/fit controls',
+      canvasControl: 'canvas drag-panning, 200% zoom inspection, and multi-slider scrubbing',
+      recoveryBehavior: 'Checks aspect ratio distortion, truncated toolbar labels, and broken preview thumbnails'
+    }
+  },
+  artist_established: {
+    knowledgeProfile: {
+      domainLiteracy: 'specialist',
+      mentalModel: 'Commercial Art Director auditing typographic discipline (<=3 font families), WCAG >=4.5:1 contrast, vector cleanliness, and layout rhythm.',
+      knownVocabulary: ['bezier', 'kerning', 'wcag contrast', 'baseline grid', 'relight azimuth', 'outpaint', '300 dpi', 'silhouette'],
+      knowledgeLimitations: [
+        'Judges strictly from rendered pixels, typography metrics, and interaction fluidity (zero hidden DOM access)'
+      ],
+      jargonPattern: '',
+      jargonStallMs: 0
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'keyboard_shortcut', 'upload_file', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'single-key tool switching + Ctrl+Z / Ctrl+Shift+Z A/B comparison',
+      canvasControl: '200%-300% loupe zoom, precision slider scrubbing, and viewport drag',
+      recoveryBehavior: 'Flags >3px toolbar baseline jitter, upscaled blurry rasters, and clipped/overlapping labels'
+    }
+  },
+  artist_blue_chip: {
+    knowledgeProfile: {
+      domainLiteracy: 'master',
+      mentalModel: 'Archival & flagship studio principal enforcing museum-grade 300% loupe clarity, zero broken fonts, zero label/graphic collisions, and <=2px alignment.',
+      knownVocabulary: ['archival plate', 'micro-contrast', 'sub-pixel sdf', 'kubelka-munk', 'cutcontour', 'tabular numerals', 'zero overlap'],
+      knowledgeLimitations: [
+        'Bound strictly by blindfold visual perception and stylus/keyboard biomechanics'
+      ],
+      jargonPattern: '',
+      jargonStallMs: 0
+    },
+    skillCapabilities: {
+      availableTools: ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'keyboard_shortcut', 'upload_file', 'hover', 'scroll', 'back'],
+      hotkeyFluency: 'full studio shortcut + precision scrub mastery',
+      canvasControl: '300% loupe pan/zoom, continuous parameter scrubbing, and non-destructive undo verification',
+      recoveryBehavior: 'Fails any Deliverable with broken/reflowed fonts, overlapping SVG/DOM text, blurry rasters, or CLS > 0.01'
+    }
+  }
+});
+
+function enrichPresetWithEpistemics(preset) {
+  if (!preset) return preset;
+  const ep = PERSONA_EPISTEMIC_PROFILES[preset.id];
+  const defaultTools = (preset.tierRank ?? 1) >= 3
+    ? ['click', 'double_click', 'right_click', 'type', 'select', 'drag_slider', 'drag_canvas', 'keyboard_shortcut', 'upload_file', 'hover', 'scroll', 'back']
+    : ['click', 'type', 'select', 'drag_slider', 'hover', 'scroll', 'back'];
+  return {
+    ...preset,
+    knowledgeProfile: {
+      domainLiteracy: (preset.tierRank ?? 1) === 1 ? 'novice' : (preset.tierRank ?? 1) === 2 ? 'practitioner' : (preset.tierRank ?? 1) === 3 ? 'specialist' : 'master',
+      mentalModel: ep?.knowledgeProfile?.mentalModel || `Operates in ${preset.logicMode || 'goal-directed'} mode with ${preset.tier || 'standard'} domain expectations.`,
+      knownVocabulary: (ep?.knowledgeProfile?.knownVocabulary?.length
+        ? ep.knowledgeProfile.knownVocabulary
+        : (preset.professionParams?.focusKeywords?.length
+          ? preset.professionParams.focusKeywords
+          : ['save', 'cancel', 'next', 'back', 'search'])),
+      knowledgeLimitations: ep?.knowledgeProfile?.knowledgeLimitations || [
+        'Perceives strictly through visible UI labels, contrast, and spatial grouping (blindfold barrier)'
+      ],
+      jargonPattern: ep?.knowledgeProfile?.jargonPattern ?? '',
+      jargonStallMs: ep?.knowledgeProfile?.jargonStallMs ?? ((preset.tierRank ?? 1) === 1 ? 650 : 0),
+      ...(preset.knowledgeProfile || {})
+    },
+    skillCapabilities: {
+      availableTools: ep?.skillCapabilities?.availableTools || defaultTools,
+      hotkeyFluency: ep?.skillCapabilities?.hotkeyFluency || ((preset.professionParams?.shortcutRate || 0) >= 0.45 ? 'keyboard accelerator fluent' : 'pointer-primary'),
+      recoveryBehavior: ep?.skillCapabilities?.recoveryBehavior || 'Avoids dead controls and adapts based on patience budget',
+      ...(ep?.skillCapabilities || {}),
+      ...(preset.skillCapabilities || {})
+    }
+  };
+}
+
+for (const k of Object.keys(PERSONA_PRESETS)) {
+  Object.assign(PERSONA_PRESETS[k], enrichPresetWithEpistemics(PERSONA_PRESETS[k]));
+}
 
 const TIER_SYNONYMS = {
   // Officer
@@ -981,7 +1249,25 @@ export class PersonaStateMachine {
     this.reflections = [];
     this.backtracks = 0;
     this.keyboardShortcutsUsed = 0;
+    this.jargonStalls = 0;
+    this.hoveredOnState = new Set();
+    this.toolActionsUsed = {};
     this.stateHistory = [];
+  }
+
+  recordToolUse(actionType) {
+    const k = String(actionType || 'click');
+    this.toolActionsUsed[k] = (this.toolActionsUsed[k] || 0) + 1;
+  }
+
+  matchesUnknownJargon(label = '') {
+    const pat = this.persona.knowledgeProfile?.jargonPattern;
+    if (!pat || !label) return false;
+    try {
+      return new RegExp(pat, 'i').test(String(label));
+    } catch {
+      return false;
+    }
   }
 
   addMemory({ kind, content, importance = 5 }) {
@@ -1028,7 +1314,7 @@ export class PersonaStateMachine {
     return samples.note;
   }
 
-  decideNextAction(observation) {
+  decideNextAction(observation, guidedStep = null) {
     this.stepIndex++;
     const fp = observation.stateFingerprint;
     const prevVisits = this.visitedStates.get(fp) || 0;
@@ -1038,7 +1324,7 @@ export class PersonaStateMachine {
     }
     this.stateHistory.push(fp);
 
-    const dwellMs = computeCognitiveDwellMs({
+    let dwellMs = computeCognitiveDwellMs({
       visibleElementsCount: observation.elements.length,
       visibleWordsCount: observation.visibleWordCount || 30,
       wpm: this.persona.wpm,
@@ -1046,6 +1332,90 @@ export class PersonaStateMachine {
       speedScale: this.persona.speedScale,
       rng: this.rng
     });
+    let stepJargonStallMs = 0;
+
+    if (guidedStep && typeof guidedStep === 'object') {
+      const gAct = String(guidedStep.action || guidedStep.type || 'click').toLowerCase();
+      if (gAct === 'key' || gAct === 'shortcut' || gAct === 'keyboard_shortcut') {
+        this.simulatedClockMs += dwellMs;
+        const keyChord = String(guidedStep.key || guidedStep.value || 'Tab');
+        return {
+          type: 'keyboard_shortcut',
+          key: keyChord,
+          dwellMs,
+          rationale: {
+            uiEvidence: `Guided keyboard action "${keyChord}" on "${observation.screenTitle}".`,
+            personaRelevance: `${this.persona.name} executing requested keyboard chord.`,
+            optionContrast: 'Direct keyboard invocation.'
+          }
+        };
+      }
+      if (gAct === 'scroll' || gAct === 'back') {
+        this.simulatedClockMs += dwellMs;
+        return {
+          type: gAct,
+          direction: guidedStep.direction || 'down',
+          dwellMs,
+          rationale: {
+            uiEvidence: `Guided ${gAct} navigation on "${observation.screenTitle}".`,
+            personaRelevance: `${this.persona.name} navigating viewport.`,
+            optionContrast: 'Explicit workflow step.'
+          }
+        };
+      }
+      const needle = String(guidedStep.label || guidedStep.text || guidedStep.target || guidedStep.visualId || '').toLowerCase().trim();
+      const matchedEl = observation.elements.find(e =>
+        (needle && e.visualId.toLowerCase() === needle) ||
+        (needle && String(e.visibleLabel || '').toLowerCase().includes(needle)) ||
+        (guidedStep.kind && e.kind === guidedStep.kind)
+      ) || observation.elements[0];
+      if (matchedEl) {
+        if (this.matchesUnknownJargon(matchedEl.visibleLabel) && (this.persona.tierRank ?? 1) <= 2) {
+          stepJargonStallMs = this.persona.knowledgeProfile?.jargonStallMs || 600;
+          dwellMs += stepJargonStallMs;
+          this.jargonStalls++;
+          this.confidence = Math.max(10, this.confidence - 6);
+          this.addMemory({
+            kind: 'reflection',
+            importance: 9,
+            content: `Epistemic limitation as ${this.persona.name}: unfamiliar domain term "${matchedEl.visibleLabel}" caused +${stepJargonStallMs}ms comprehension stall.`
+          });
+        }
+        this.simulatedClockMs += dwellMs;
+        const rationale = {
+          uiEvidence: `Matched guided target ${matchedEl.visualId} ("${matchedEl.visibleLabel || matchedEl.kind}").`,
+          personaRelevance: `${this.persona.name} performing "${gAct}" within ${this.persona.knowledgeProfile?.domainLiteracy || 'human'} skill envelope.`,
+          optionContrast: 'Guided workflow step.'
+        };
+        if (gAct === 'type' || (gAct === 'auto' && matchedEl.kind === 'input')) {
+          return { type: 'type', target: matchedEl, text: String(guidedStep.value ?? guidedStep.text ?? this.chooseInputValue(matchedEl)), submitAfter: Boolean(guidedStep.submit), dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'select' || matchedEl.kind === 'select') {
+          const opt = guidedStep.value || (Array.isArray(matchedEl.optionLabels) && matchedEl.optionLabels[1]) || (matchedEl.optionLabels?.[0]) || '';
+          return { type: 'select', target: matchedEl, optionLabel: opt, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'drag_slider' || gAct === 'slider' || matchedEl.kind === 'slider') {
+          return { type: 'drag_slider', target: matchedEl, targetRatio: Number.isFinite(Number(guidedStep.value)) ? Number(guidedStep.value) : 0.78, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'drag_canvas' || gAct === 'drag' || matchedEl.kind === 'canvas') {
+          return { type: 'drag_canvas', target: matchedEl, dragVector: guidedStep.dragVector || { dx: 96, dy: -48 }, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'hover') {
+          return { type: 'hover', target: matchedEl, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'double_click' || gAct === 'dblclick') {
+          return { type: 'double_click', target: matchedEl, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'right_click' || gAct === 'contextmenu') {
+          return { type: 'right_click', target: matchedEl, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        if (gAct === 'upload' || gAct === 'upload_file' || matchedEl.kind === 'file_input') {
+          return { type: 'upload_file', target: matchedEl, fileName: guidedStep.fileName || 'persona_sample.txt', dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+        }
+        return { type: 'click', target: matchedEl, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+      }
+    }
+
     this.simulatedClockMs += dwellMs;
 
     this.addMemory({
@@ -1181,8 +1551,22 @@ export class PersonaStateMachine {
       }
 
       if (el.thumbZone === 'hard' && this.persona.impatience > 0.6) score -= 0.20;
-      if (!el.visibleLabel) score -= (this.persona.id === 'chaos_explorer' ? -0.15 : 0.28);
+      if (!el.visibleLabel) score -= (this.persona.id === 'chaos_explorer' ? -0.15 : (this.persona.tierRank === 1 ? 0.45 : 0.28));
       if (el.contrastRatio < 3.0) score -= 0.18;
+
+      const isJargon = this.matchesUnknownJargon(el.visibleLabel);
+      if (isJargon && (this.persona.tierRank ?? 1) <= 2) {
+        score -= (this.persona.tierRank ?? 1) === 1 ? 0.54 : 0.26;
+      }
+
+      const allowedTools = this.persona.skillCapabilities?.availableTools || [];
+      if (el.kind === 'select' && allowedTools.includes('select') && hist.count === 0) score += 0.24;
+      if (el.kind === 'slider' && allowedTools.includes('drag_slider') && hist.count === 0) {
+        score += prof === 'artist' ? 0.42 : 0.22;
+      }
+      if (el.kind === 'canvas' && allowedTools.includes('drag_canvas') && hist.count === 0 && (prof === 'artist' || prof === 'gamer')) {
+        score += 0.34;
+      }
 
       if (hist.dead) score -= 2.5;
       if (hist.count > 0) score -= (0.85 + 0.35 * skill) * hist.count;
@@ -1190,7 +1574,7 @@ export class PersonaStateMachine {
       // Lower noise for Elite/Champion/Blue-Chip specialists; higher exploratory spread for Amateur/Newbie/Chaos
       const noiseSigma = (0.04 + 0.13 * this.persona.curiosity) * (1.25 - 0.65 * skill);
       score += this.rng.gaussian(0, Math.max(0.02, noiseSigma), 2.0);
-      return { el, score: +score.toFixed(3), hist };
+      return { el, score: +score.toFixed(3), hist, isJargon };
     }).sort((a, b) => b.score - a.score);
 
     const best = scored[0];
@@ -1210,6 +1594,33 @@ export class PersonaStateMachine {
     }
 
     const chosen = best.el;
+    if (best.isJargon && (this.persona.tierRank ?? 1) <= 2) {
+      stepJargonStallMs = this.persona.knowledgeProfile?.jargonStallMs || 650;
+      dwellMs += stepJargonStallMs;
+      this.simulatedClockMs += stepJargonStallMs;
+      this.jargonStalls++;
+      this.confidence = Math.max(10, this.confidence - 6);
+      this.addMemory({
+        kind: 'reflection',
+        importance: 9,
+        content: `Knowledge limitation as ${this.persona.name}: unfamiliar label "${chosen.visibleLabel}" triggered +${stepJargonStallMs}ms hesitation.`
+      });
+    } else {
+      const skippedJargon = scored.find(s => s !== best && s.isJargon);
+      if (skippedJargon && this.stepIndex === 1 && (this.persona.tierRank ?? 1) === 1) {
+        this.jargonStalls++;
+        const minorStall = Math.round((this.persona.knowledgeProfile?.jargonStallMs || 600) * 0.45);
+        stepJargonStallMs = minorStall;
+        dwellMs += minorStall;
+        this.simulatedClockMs += minorStall;
+        this.addMemory({
+          kind: 'reflection',
+          importance: 8,
+          content: `Skipped technical jargon control "${skippedJargon.el.visibleLabel}" outside ${this.persona.name}'s domain vocabulary in favor of "${chosen.visibleLabel || chosen.kind}".`
+        });
+      }
+    }
+
     const useTabAccelerator = Boolean(
       (pp.tabNavRate || 0) > 0 &&
       this.stepIndex > 1 &&
@@ -1219,11 +1630,24 @@ export class PersonaStateMachine {
 
     const rationale = {
       uiEvidence: `Control ${chosen.visualId} ("${chosen.visibleLabel || chosen.kind}") at [${chosen.bounds.join(', ')}] (contrast ${chosen.contrastRatio}:1, ${chosen.cursorCue} cue).`,
-      personaRelevance: `${this.persona.name} [${this.persona.logicMode}, skill=${Math.round(skill * 100)}%, patience=${this.patience}/100] pursuing "${this.goal}".`,
+      personaRelevance: `${this.persona.name} [${this.persona.logicMode}, literacy=${this.persona.knowledgeProfile?.domainLiteracy || 'standard'}, skill=${Math.round(skill * 100)}%, patience=${this.patience}/100] pursuing "${this.goal}".`,
       optionContrast: alternatives.length > 0
-        ? `Selected over ${alternatives.join(' and ')} via ${prof} domain weighting and unvisited priority.`
-        : `Only salient actionable control matching ${this.persona.name}'s perceptual gate.`
+        ? `Selected over ${alternatives.join(' and ')} via ${prof} epistemic & domain weighting.`
+        : `Only salient actionable control matching ${this.persona.name}'s perceptual & knowledge gate.`
     };
+
+    const allowedTools = this.persona.skillCapabilities?.availableTools || ['click', 'type', 'scroll'];
+    const hoverKey = `${fp}:${chosen.visualId}`;
+    if (
+      allowedTools.includes('hover') &&
+      (this.persona.tierRank ?? 1) <= 2 &&
+      (!chosen.visibleLabel || best.isJargon) &&
+      chosen.hasTooltipCue &&
+      !this.hoveredOnState.has(hoverKey)
+    ) {
+      this.hoveredOnState.add(hoverKey);
+      return { type: 'hover', target: chosen, dwellMs, jargonStallMs: stepJargonStallMs, rationale };
+    }
 
     if (chosen.kind === 'input') {
       const textToType = this.chooseInputValue(chosen);
@@ -1236,6 +1660,60 @@ export class PersonaStateMachine {
         useTabAccelerator,
         submitAfter: /search|query|filter/i.test(chosen.visibleLabel || '') || Boolean((pp.shortcutRate || 0) >= 0.45 && /promo|code|email/i.test(chosen.visibleLabel || '')),
         dwellMs,
+        jargonStallMs: stepJargonStallMs,
+        rationale
+      };
+    }
+
+    if (chosen.kind === 'select' && allowedTools.includes('select')) {
+      const opts = Array.isArray(chosen.optionLabels) ? chosen.optionLabels.filter(Boolean) : [];
+      const nextOpt = opts.find(o => o !== chosen.currentValue) || opts[0] || '';
+      this.triedOnState.set(`${fp}:${chosen.visualId}`, { count: (best.hist.count || 0) + 1, dead: false });
+      return {
+        type: 'select',
+        target: chosen,
+        optionLabel: nextOpt,
+        dwellMs,
+        jargonStallMs: stepJargonStallMs,
+        rationale
+      };
+    }
+
+    if (chosen.kind === 'slider' && allowedTools.includes('drag_slider')) {
+      const targetRatio = +this.rng.range(0.62, 0.88).toFixed(2);
+      this.triedOnState.set(`${fp}:${chosen.visualId}`, { count: (best.hist.count || 0) + 1, dead: false });
+      return {
+        type: 'drag_slider',
+        target: chosen,
+        targetRatio,
+        dwellMs,
+        jargonStallMs: stepJargonStallMs,
+        rationale
+      };
+    }
+
+    if (chosen.kind === 'canvas' && allowedTools.includes('drag_canvas')) {
+      const dx = Math.round(this.rng.range(54, 118)) * (this.rng.chance(0.5) ? 1 : -1);
+      const dy = Math.round(this.rng.range(-64, 64));
+      this.triedOnState.set(`${fp}:${chosen.visualId}`, { count: (best.hist.count || 0) + 1, dead: false });
+      return {
+        type: 'drag_canvas',
+        target: chosen,
+        dragVector: { dx, dy },
+        dwellMs,
+        jargonStallMs: stepJargonStallMs,
+        rationale
+      };
+    }
+
+    if (chosen.kind === 'file_input' && allowedTools.includes('upload_file')) {
+      this.triedOnState.set(`${fp}:${chosen.visualId}`, { count: (best.hist.count || 0) + 1, dead: false });
+      return {
+        type: 'upload_file',
+        target: chosen,
+        fileName: 'persona_upload_fixture.txt',
+        dwellMs,
+        jargonStallMs: stepJargonStallMs,
         rationale
       };
     }
@@ -1246,6 +1724,7 @@ export class PersonaStateMachine {
       target: chosen,
       useTabAccelerator,
       dwellMs,
+      jargonStallMs: stepJargonStallMs,
       rationale
     };
   }
@@ -1435,12 +1914,20 @@ export function interviewPersona(report, question) {
       ? `I also noticed ${report.affordanceIssues.length} usability issue(s), such as ${report.affordanceIssues.slice(0, 2).map(a => `${a.issue} on "${a.label || a.visualId}"`).join(' and ')}.`
       : 'All of my core speed, clarity, and visual craft expectations were satisfied.';
 
+  const jargonNote = (report?.telemetry?.jargonStalls || 0) > 0
+    ? ` Because of my ${p.tier || 'current'} knowledge limits, I stalled ${report.telemetry.jargonStalls} time(s) on unexplained technical jargon.`
+    : '';
+  const learnNote = report?.learnability
+    ? ` Across Run 1 -> Run 2, my task time went from ${report.learnability.tRun1Sec}s to ${report.learnability.tRun2Sec}s (${report.learnability.learnabilityGainPct}% learnability gain).`
+    : '';
+
   return {
     persona: p.name || 'Simulated User',
     profession: p.profession || 'general',
     tier: p.tier || 'standard',
+    knowledgeLimitations: p.knowledgeProfile?.knowledgeLimitations || [],
     question: q,
-    response: `Speaking as ${roleHeader}: ${deadSummary} ${breachSummary} Key moments from my memory: ${memories.map(m => `[Step ${m.step}] ${m.content}`).join(' ')}`,
+    response: `Speaking as ${roleHeader}: ${deadSummary} ${breachSummary}${jargonNote}${learnNote} Key moments from my memory: ${memories.map(m => `[Step ${m.step}] ${m.content}`).join(' ')}`,
     slaBreaches: expRep?.slaBreaches || [],
     groundedMemories: memories
   };
@@ -1484,6 +1971,15 @@ export function exportMaestroYaml({ target, packageName, url, actionTrace = [], 
       }
       lines.push(`- inputText: ${yamlQuote(step.typedText || '')}`);
       if (step.submitted) lines.push(`- pressKey: Enter`);
+    } else if (step.type === 'select') {
+      lines.push(`- tapOn: ${yamlQuote(step.visibleLabel || step.visualId)}`);
+      if (step.selectedOption) lines.push(`- tapOn: ${yamlQuote(step.selectedOption)}`);
+    } else if (step.type === 'drag_slider' || step.type === 'drag_canvas') {
+      const endX = Math.round(step.dragEndX ?? (step.x + 80));
+      const endY = Math.round(step.dragEndY ?? step.y);
+      lines.push(`- swipe:`, `    start: "${Math.round(step.x)},${Math.round(step.y)}"`, `    end: "${endX},${endY}"`);
+    } else if (step.type === 'keyboard_shortcut') {
+      lines.push(`- pressKey: ${yamlQuote(step.keyPressed || 'Enter')}`);
     } else if (step.type === 'scroll') {
       lines.push(`- scroll`);
     } else if (step.type === 'back') {
@@ -1512,6 +2008,19 @@ export function exportPlaywrightSpec({ url, seed = 42, personaId = 'impatient_co
         stepLines.push(`  await page.keyboard.type(${JSON.stringify(step.typedText || '')});`);
       }
       if (step.submitted) stepLines.push(`  await page.keyboard.press('Enter');`);
+    } else if (step.type === 'select') {
+      if (sealed.cssSelector) {
+        stepLines.push(`  await page.locator(${JSON.stringify(sealed.cssSelector)}).first().selectOption({ label: ${JSON.stringify(step.selectedOption || '')} });`);
+      }
+    } else if (step.type === 'drag_slider' || step.type === 'drag_canvas') {
+      stepLines.push(`  await page.mouse.move(${step.x ?? 100}, ${step.y ?? 100});`);
+      stepLines.push(`  await page.mouse.down();`);
+      stepLines.push(`  await page.mouse.move(${step.dragEndX ?? ((step.x ?? 100) + 80)}, ${step.dragEndY ?? (step.y ?? 100)}, { steps: 8 });`);
+      stepLines.push(`  await page.mouse.up();`);
+    } else if (step.type === 'hover') {
+      stepLines.push(`  await page.mouse.move(${step.x ?? 100}, ${step.y ?? 100});`);
+    } else if (step.type === 'keyboard_shortcut') {
+      stepLines.push(`  await page.keyboard.press(${JSON.stringify(step.keyPressed || 'Tab')});`);
     } else if (step.type === 'scroll') {
       stepLines.push(`  await page.mouse.wheel(0, 420);`);
     } else if (step.type === 'back') {

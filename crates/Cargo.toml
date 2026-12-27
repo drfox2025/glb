@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["mcp-runner", "mcp-fs-cas", "mcp-media-glb", "mcp-code-index", "mcp-host-guard"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.release.package.mcp-media-glb]
+opt-level = 3
+
+[profile.release.package.mcp-code-index]
+opt-level = 3
+
+[profile.release.package.mcp-host-guard]
+opt-level = 3
+

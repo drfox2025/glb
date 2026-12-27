@@ -1,0 +1,47 @@
+# PersonaLoop v4.0 Persona Epistemic Matrix (Knowledge Limitations, Skills & Behaviors)
+
+Defines cognitive vocabulary ceilings, mental models, motor/tool capabilities, and error-recovery behaviors for all 18 PersonaLoop agents (`src/eval/personaloop-profiles.mjs`).
+
+## 1. Epistemic Jargon-Barrier Mechanics (`PersonaStateMachine`)
+
+Real novices do not fail only because they move the mouse slower; they fail when an interface leaks internal engineering, color-science, or hardcore genre terminology without visual signifiers or plain-English labels:
+
+- **`knownVocabulary`**: Terms the persona recognizes immediately with zero extra Hick dwell.
+- **`knowledgeLimitations`**: Domain concepts outside the persona's mental model that cause comprehension errors or risky guesses.
+- **`jargonPattern` & `jargonStallMs`**: Regex matching unexplained technical labels on visible controls. When matched (and no plain-language helper or visual preset accompanies it), `decideNextAction()` injects `jargonStallMs` (`+420..1050 ms`), reduces step confidence, increments `telemetry.jargonStalls`, and triggers a `hover` tooltip probe (if `hasTooltipCue` is visible) or shifts selection toward plain-language controls.
+
+## 2. Officer Track (`officer_beginner` .. `officer_elite`) — SaaS, Admin, ERP, Spreadsheets, Docs
+
+| Persona ID | Level | Mental Model & Knowledge Limitations | Motor & Toolset (`availableTools`) | Error-Recovery & Frustration Behavior |
+| --- | --- | --- | --- | --- |
+| `officer_beginner` | **1** | **Paper-form mental model**: understands `Save`, `Submit`, `Search`, `Email`, `Print`, `Cancel`. **Stalls (`+920 ms`)** on `Regex`, `Webhook`, `Idempotency`, `Cron`, `JSON/YAML`, `OAuth`, `SQL`, `Pivot Schema`, or icon-only toolbar glyphs. | `click`, `type`, `select`, `scroll`, `back` (`hotkeyFluency: 0.05`, `formFluency: 0.45`). | Re-reads top-to-bottom serially; clicks disabled Submit expecting an explanation; panics (`+35 F`) if modal backdrop click wipes typed fields (`bailoutFrustration: 70`). |
+| `officer_intermediate` | **2** | **Daily back-office operator**: understands `Filter`, `Sort`, `CSV Export`, `Status`, `Bulk Select`, `Draft`. **Stalls (`+520 ms`)** on `GraphQL`, `CRDT`, `ETag`, `CIDR`, `JMESPath`, `AST`. | Adds `hover`, `double_click`, `drag_slider`, `upload_file`, basic `Tab`/`Enter`/`Ctrl+C`/`Ctrl+V` (`hotkeyFluency: 0.35`). | Uses browser Back or `Reset Filters` once when stuck; expects inline field validation without losing neighboring inputs. |
+| `officer_professional` | **3** | **Power analyst / ops lead**: fluent in batch filters, keyboard grid traversal, permission roles, CSV/XLSX schemas, and audit logs. Flags ambiguous status states or unaligned numeric columns. | Full 10-tool suite including `right_click` context menus and `keyboard_shortcut` (`Tab`, `Shift+Tab`, `Enter`, `Esc`, `Ctrl+S`) (`hotkeyFluency: 0.68`). | Immediately presses `Esc` or `Ctrl+Z` on wrong modal; audits `Run 1 -> Run 2` click excise on repetitive entry tasks. |
+| `officer_elite` | **4** | **High-throughput systems auditor**: zero vocabulary barrier; audits keyboard focus rings, optimistic save latency (`<= 48 ms`), `CLS <= 0.01`, idempotent submit locks, and tabular numeral alignment. | Full 10-tool suite with keyboard-first execution (`hotkeyFluency: 0.88`, `formFluency: 0.98`). | Zero tolerance for dead clicks, silent validation drops, or focus traps; logs immediate SLA breach on focus loss after modal close. |
+
+## 3. Gamer Track (`gamer_newbie` .. `gamer_champion`) — Browser/Canvas/WebGL & Godot 4 Games
+
+| Persona ID | Level | Mental Model & Knowledge Limitations | Motor, APM & Toolset (`availableTools`) | Error-Recovery & Combat/UI Behavior |
+| --- | --- | --- | --- | --- |
+| `gamer_newbie` (`RookieKnight`) | **1** | **Visual arcade intuition**: understands `Play`, `Attack`, `Move`, `Heal`, `Inventory`, green=good / red=danger. **Stalls (`+950 ms`)** on `AoE Falloff`, `IFRAME`, `DPS/DoT`, `Hitscan`, `Min-Max Proc`, `Line-of-Fire Cover Penalty`, `Moat Defense Delta`, or unlabelled skill runes. | `45 APM` (`speedScale: 1.18`); `click`, `hover`, `drag_canvas` (basic pan), `scroll` (`hotkeyFluency: 0.05`, `canvasControl: 0.35`). | Clicks big HUD buttons exclusively; misses subtle peripheral debuff icons; rage-clicks (`2-3` taps) if unit/button ignores click during animation lock without visual cue. |
+| `gamer_intermediate` (`SilverVanguard`) | **2** | **Genre-familiar player**: understands `Cooldown`, `Mana`, `AoE`, `Crit`, `Wait/Defend`, `Shield`, `Turn Order`. **Stalls (`+480 ms`)** on opaque engine terms (`Hurtbox Frame-Data`, `Deterministic Lockstep`, `NavMesh`). | `110 APM` (`maxInpMs: 120 ms`); adds `right_click` (move/cancel), `double_click`, `drag_slider`, `1-4`/`Space` hotkeys (`hotkeyFluency: 0.35`). | Probes hover damage previews before committing attacks; frustrated when committed damage diverges from hover preview. |
+| `gamer_expert` (`MythicStriker`) | **3** | **Competitive tactician**: masters terrain cover, AoE resistance math, action-point economy, and hotkey skill chaining. Audits hitbox-to-sprite parity and camera pan responsiveness. | `195 APM` (`maxInpMs: 75 ms`); full 10-tool suite with fast canvas drag & `Q/W/E/R/1-6/Esc` hotkeys (`hotkeyFluency: 0.70`, `canvasControl: 0.85`). | Cancels mis-selected abilities via `right_click` or `Esc`; flags dropped inputs during cast transitions. |
+| `gamer_champion` (`GrandmasterZero`) | **4** | **Tournament grandmaster**: zero tactical/mechanical jargon barrier; verifies exact combat formula parity (moat penalties, obstacle cover, resurrection state invariants) and `<= 48 ms` input-to-photon latency. | `285 APM` (`maxInpMs: 48 ms`, `speedScale: 0.46`); `85%` hotkey execution + precision canvas vector drags (`canvasControl: 0.98`). | Stress-tests `100-150 ms` pre-input buffering and rapid command chains; flags any `> 48 ms` hitch or state-desync bug as `P0/P1`. |
+
+## 4. Artist Track (`artist_amateur` .. `artist_blue_chip`) — Creative 2D/3D/Vector/Photo Studios & Editorial UI
+
+| Persona ID | Level | Mental Model & Knowledge Limitations | Motor & Studio Toolset (`availableTools`) | Aesthetic & Workflow Recovery Behavior |
+| --- | --- | --- | --- | --- |
+| `artist_amateur` | **1** | **Consumer photo/drawing app model**: understands `Brush`, `Color`, `Size`, `Erase`, `Undo`, `Download PNG`. **Stalls (`+1020 ms`)** on `ACEScg`, `OCIO`, `LUT`, `Kubelka-Munk`, `GCR TAC<=280%`, `SDF`, `BVH`, `SubD Manifold`, `Normal/Roughness Bake`, `Bezier Handle Continuity`. | `click`, `type`, `select`, `drag_slider`, `drag_canvas` (basic stroke), `upload_file` (`hotkeyFluency: 0.06`, `canvasControl: 0.42`). | Fears destructive edits without a prominent `Undo` button; hovers mystery tool icons looking for plain tooltips; abandons if export produces blank/corrupt canvas. |
+| `artist_emerging` | **2** | **Indie creator / junior designer**: understands `Layers`, `Blend Mode`, `Opacity`, `SVG`, `DPI`, `Aspect Ratio`, `Hex Color`, `Keyframe`. **Stalls (`+540 ms`)** on `Kubelka-Munk`, `Split-Normal Welding`, `Choked White Underbase`, `CIEDE2000`. | Adds `hover`, `double_click`, `right_click`, `Ctrl+Z`, `B/V/E` tool keys (`hotkeyFluency: 0.36`, `canvasControl: 0.68`). | Audits `< 12 px` micro-labels, squished thumbnails, and inconsistent padding; recovers via `Ctrl+Z` when slider scrub overshoots. |
+| `artist_established` | **3** | **Senior production designer / 3D artist**: fluent in vector topology, PBR maps, WCAG contrast, non-destructive adjustment stacks, and responsive grid hierarchy. | Full 10-tool suite with `20-step` smooth `drag_slider` & `drag_canvas` strokes (`hotkeyFluency: 0.68`, `canvasControl: 0.88`). | Flags `LayoutCount` jank during canvas pan/scrub, stretched `> 1.28x` rasters, clipped labels, and HUD panels occluding active artwork. |
+| `artist_blue_chip` | **4** | **Principal art director / commercial print & studio master**: full color-science, CAM/RIP, typography, and 3D manifold literacy. Enforces `>= 92/100` commercial release polish. | Full 10-tool suite with muscle-memory single-key hotkeys (`hotkeyFluency: 0.86`, `canvasControl: 0.97`). | Zero tolerance for broken font fallbacks, SVG/DOM label collisions, `viewBox` clipping, muddy `< 4.5:1` button contrast, or preview-vs-export color drift. |
+
+## 5. General Human UX Archetypes (`6` Cross-Domain Stress Profiles)
+
+- **`first_time_novice`**: Zero product familiarity (`jargonStallMs: 980 ms`); clicks highest-salience visual element first and abandons rapidly on cryptic errors.
+- **`impatient_commuter`**: Mobile/one-handed mindset (`patience: 45`, `maxInpMs: 110 ms`); skips body copy, taps primary CTAs fast, bails on multi-screen wizards.
+- **`elderly_low_vision`**: Needs `>= 36 px` / `48 dp` hitboxes, `>= 14 px` crisp typography, `>= 7:1` contrast, and zero time-limited hover menus (`speedScale: 1.45`).
+- **`screen_reader_keyboard`**: Pure `Tab` / `Shift+Tab` / `Enter` / `Space` / `Esc` navigation (`hotkeyFluency: 0.98`); exposes missing `tabIndex`, unlabeled `aria-label` icons, and focus traps immediately.
+- **`power_shortcut_pro`**: Cross-domain hotkey & batch-action power user; measures `Run 1 vs Run 2` mechanical click excise.
+- **`chaotic_fat_finger` (`chaos_explorer`)**: High motor tremor + rapid double-taps + boundary/Unicode text inputs (`BOUNDARY_WHITESPACE_AND_UNICODE_OVERFLOW_CHECK`) to uncover layout overflow and unhandled state transitions.

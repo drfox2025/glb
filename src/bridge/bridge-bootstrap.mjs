@@ -10,6 +10,7 @@ import { getSwitchyardTierCatalog, getStageHold, loadRoutingStats, summarizeRout
 import { jailedPath } from './bridge-fs.mjs';
 import { text } from './bridge-schemas.mjs';
 import { readContinuationBrief } from '../mesh/long-task-continuity.mjs';
+import { ALWAYS_ON_SMART_PLANNER_META, evaluateSmartPlannerSuggestion } from '../mesh/smart-planner-catalog.mjs';
 
 export async function executeWorkspaceBootstrap({
   args,
@@ -31,9 +32,11 @@ export async function executeWorkspaceBootstrap({
   getEconomizer,
   getTools,
   getSessionSignals,
-  buildAgentInstructions
+  buildAgentInstructions,
+  resetSessionContextBudget
 }) {
   if (!process.env.NODE_TEST_CONTEXT) prewarmMeshPeer();
+  if (typeof resetSessionContextBudget === 'function') resetSessionContextBudget();
   const bootActor = resolveSessionActorId(args.actor, sessionKey, 'cloud');
   sessionBootstrapped.add(`${path.resolve(callRoot)}::${bootActor}`);
   sessionBootstrapped.add(`${path.resolve(callRoot)}::cloud`);
@@ -100,14 +103,24 @@ export async function executeWorkspaceBootstrap({
   const recoveredOutcome =
     typeof args.recoverKey === 'string' && args.recoverKey.trim() ? idemJournal.get(args.recoverKey.trim()) : undefined;
   const sharedProgress = { ...peerDigestBase, viewerActor: bootActor, ...(peerCoordSync?.ok ? { peerSync: peerCoordSync } : {}) };
+  const suggestedForConversation = evaluateSmartPlannerSuggestion({
+    query: bootQuery,
+    workspace: entry.workspace,
+    toolName: 'workspace_bootstrap',
+    activeGoal: brief.activeGoal ?? cp?.goal ?? '',
+    activeSkills: bootCatalog.activeSkills,
+    canonicalNames: bootCatalog.skills.map((s) => s.name)
+  });
   const skillLibrary = {
     universalSharedLibrary: true,
+    alwaysOnRouter: ALWAYS_ON_SMART_PLANNER_META,
     canonicalSkillsCount: bootCatalog.totalCanonical,
     sessionId: sessionKey,
     sessionActiveSkills: bootCatalog.activeSkills,
+    suggestedForConversation,
     availableSkills: bootCatalog.skills.map((s) => s.name),
     usage:
-      'harness_skills({ action: "route", query: "<task>", autoLoad: true }) or batch_action({ searches: [{ skill: "load:<name>" | "unload:<name>" | "active" }] })'
+      'smart-planner v3.1 is auto-loaded on every session and modulates focal skills per conversation phase. Activate suggested skills via harness_skills({ action: "load", skills: [...] }) or batch_action({ searches: [{ skill: "load:<name>" }] })'
   };
   const slimBootPdca = brief.pdca
     ? {

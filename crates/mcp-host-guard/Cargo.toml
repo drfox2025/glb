@@ -1,0 +1,9 @@
+[package]
+name = "mcp-host-guard"
+version = "1.4.0"
+edition = "2021"
+description = "Zero-dependency Win32 Toolhelp32/PEB Host Resource Guard, CPU Affinity/Priority Controller & Stuck-Modifier Healer for Computer MCP"
+
+[[bin]]
+name = "mcp-host-guard"
+path = "src/main.rs"

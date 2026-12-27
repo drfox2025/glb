@@ -5,12 +5,21 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const localRoot = fileURLToPath(new URL('../..', import.meta.url));
 
-const DSH_CANDIDATE_DIRS = [
-  './.dsh-runtime',
-  './.dsh-runtime',
-  './.dsh-runtime',
-  './.dsh-runtime'
-];
+export function getDshCandidateDirs(env = process.env) {
+  const fromEnv = env?.GLB_DSH_SEARCH_DIRS
+    ? String(env.GLB_DSH_SEARCH_DIRS).split(path.delimiter).map((d) => d.trim()).filter(Boolean).map((d) => path.resolve(d))
+    : [];
+  const parentDir = path.resolve(localRoot, '..');
+  const grandParentDir = path.resolve(localRoot, '..', '..');
+  const baseNames = ['Deepseek_harness_v022', 'Deepseek-harness-v022', 'Deepseek-harness', 'Deepseek_harness'];
+  const candidates = [
+    ...fromEnv,
+    path.join(localRoot, '.dsh-runtime'),
+    ...baseNames.map((name) => path.join(parentDir, name)),
+    ...baseNames.map((name) => path.join(grandParentDir, name))
+  ];
+  return [...new Set(candidates.map((p) => path.resolve(p)))];
+}
 
 export function hasDshBuiltRuntime(dir) {
   return Boolean(
@@ -80,7 +89,7 @@ export function resolveDshSourceHome(home = process.env.BRIDGE_DSH_SOURCE ?? pro
       || /^deepseek[_-]harness$/i.test(path.basename(resolved));
     if (!isBridgeOrLegacyDsh) return undefined;
   }
-  for (const cand of DSH_CANDIDATE_DIRS) {
+  for (const cand of getDshCandidateDirs()) {
     if (hasDshBuiltRuntime(cand) || hasDshSourceTree(cand)) return cand;
   }
   return undefined;
@@ -97,7 +106,7 @@ function resolveDefaultDshHome(home) {
       return resolved;
     }
   }
-  for (const cand of DSH_CANDIDATE_DIRS) {
+  for (const cand of getDshCandidateDirs()) {
     if (existsSync(path.join(cand, 'package.json')) && existsSync(path.join(cand, 'node_modules'))) return cand;
   }
   if (home && existsSync(path.join(path.resolve(home), 'package.json'))) return path.resolve(home);
@@ -144,7 +153,7 @@ export function installedPath(name, suffix = '', home = process.env.BRIDGE_DSH_S
   const found = existsSync(store) ? readdirSync(store).filter(p => p.startsWith(prefix)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })) : [];
   if (found.length >= 1) return createRequire(path.join(store, found.at(-1), 'package.json')).resolve(name + suffix);
   if (!name.startsWith('@deepseek-ai/')) {
-    for (const altHome of DSH_CANDIDATE_DIRS) {
+    for (const altHome of getDshCandidateDirs()) {
       if (path.resolve(altHome) === path.resolve(effectiveHome)) continue;
       const altPkg = path.join(altHome, 'package.json');
       if (!existsSync(altPkg) || !existsSync(path.join(altHome, 'node_modules'))) continue;

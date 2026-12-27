@@ -1,0 +1,12 @@
+[package]
+name = "mcp-fs-cas"
+version = "1.4.0"
+edition = "2021"
+description = "Multi-threaded Win32 NTFS Workspace Manifest Scanner & Hardware SHA-256 CAS Stager for Computer MCP Time-Machine"
+license = "Apache-2.0"
+
+[[bin]]
+name = "mcp-fs-cas"
+path = "src/main.rs"
+
+[dependencies]

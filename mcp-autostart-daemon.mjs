@@ -14,6 +14,7 @@ import { spawn, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { probePublicFunnel, createFunnelHealState } from './src/infra/funnel-probe.mjs';
 import { runHostResourceGuard } from './src/infra/host-resource-guard.mjs';
+import { runRustCheckModifiers, runRustSupervisorProbe } from './src/infra/rust-host-guard.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -329,6 +330,10 @@ const bridgeFreezeTracker = createBridgeFreezeTracker({ threshold: 6, cooldownMs
 
 async function recycleHungComputerMcpChild() {
   if (process.platform !== 'win32') return { recycledPids: [] };
+  const rustRecycle = await runRustSupervisorProbe({ recycle: true });
+  if (rustRecycle) {
+    return { recycledPids: Array.isArray(rustRecycle.recycledPids) ? rustRecycle.recycledPids : [] };
+  }
   const ps = [
     '$supPids = @(Get-CimInstance Win32_Process -Filter "Name=\'ComputerMCP.exe\'" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessId);',
     'if (-not $supPids.Count) { "[]"; exit 0 }',
@@ -359,8 +364,11 @@ async function ensureComputerMcp() {
   }
   // Avoid spawning duplicate ComputerMCP.exe supervisors if one is already running and mid-restart
   if (process.platform === 'win32') {
-    const tl = await execFileAsync('tasklist.exe', ['/FI', 'IMAGENAME eq ComputerMCP.exe', '/NH'], 8000);
-    if (/ComputerMCP\.exe/i.test(tl.stdout)) {
+    const rustSup = await runRustSupervisorProbe({ recycle: false });
+    const supervisorAlive = rustSup
+      ? Boolean(rustSup.supervisorRunning)
+      : /ComputerMCP\.exe/i.test((await execFileAsync('tasklist.exe', ['/FI', 'IMAGENAME eq ComputerMCP.exe', '/NH'], 8000)).stdout);
+    if (supervisorAlive) {
       const settled = await waitForHttpOk('http://127.0.0.1:8788/api/status', 10000);
       if (settled.ok) {
         bridgeFreezeTracker.recordHealthy();
@@ -824,16 +832,19 @@ export async function releaseOrphanedWin32Modifiers({
     if (typeof probeRunner === 'function') {
       parsed = await probeRunner({ minIdleMs, reason, dryRun });
     } else {
-      const pyBin = await detectHostPython();
-      const res = await execFileAsync(
-        pyBin,
-        ['-P', '-c', WIN32_MODIFIER_GUARD_PY, String(Math.max(0, Math.floor(minIdleMs))), dryRun ? '1' : '0'],
-        6000
-      );
-      if (!res.ok) {
-        return { ok: false, reason, error: res.error || res.stderr.trim() || 'python_probe_failed', stuck: [], released: [] };
+      parsed = await runRustCheckModifiers({ minIdleMs, dryRun });
+      if (!parsed) {
+        const pyBin = await detectHostPython();
+        const res = await execFileAsync(
+          pyBin,
+          ['-P', '-c', WIN32_MODIFIER_GUARD_PY, String(Math.max(0, Math.floor(minIdleMs))), dryRun ? '1' : '0'],
+          6000
+        );
+        if (!res.ok) {
+          return { ok: false, reason, error: res.error || res.stderr.trim() || 'python_probe_failed', stuck: [], released: [] };
+        }
+        parsed = JSON.parse(res.stdout.trim() || '{}');
       }
-      parsed = JSON.parse(res.stdout.trim() || '{}');
     }
     const nowIso = new Date().toISOString();
     lastModifierGuardState.checkedAt = nowIso;

@@ -12,6 +12,13 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { sdk } from '../infra/dependencies.mjs';
+import {
+  runRustImageForensics,
+  prewarmRustMediaGlbDaemon,
+  shutdownRustMediaGlbDaemon
+} from './rust-media-glb.mjs';
+
+export { prewarmRustMediaGlbDaemon, shutdownRustMediaGlbDaemon };
 
 export const COMMERCIAL_MIN_SCORE = 92;
 
@@ -51,8 +58,9 @@ function detectPythonBin() {
     'C:\\Python313\\python.exe',
     'C:\\Python312\\python.exe',
     path.join(localAppData, 'Programs', 'Python', 'Python314', 'python.exe'),
+    path.join(localAppData, 'Programs', 'Python', 'Python313', 'python.exe'),
     path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
-        'C:\\Users\\Public\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
+    'C:\\Users\\Public\\AppData\\Local\\Programs\\Python\\Python312\\python.exe'
   ].filter(Boolean);
   for (const c of candidates) {
     try {
@@ -340,6 +348,12 @@ function runPythonForensics(absPath, category, timeoutMs = 8000) {
   });
 }
 
+async function runImageForensics(absPath, category, timeoutMs = 8000) {
+  const rustRes = await runRustImageForensics(absPath, category, timeoutMs);
+  if (rustRes && rustRes.ok) return rustRes;
+  return runPythonForensics(absPath, category, timeoutMs);
+}
+
 function parseBasicImageHeader(buf, ext) {
   if (ext === '.png' && buf.length >= 24 && buf.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
     return { ok: true, format: 'PNG', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
@@ -477,6 +491,13 @@ function scoreRasterMetrics(m, { category, filePath, minScore = COMMERCIAL_MIN_S
       defects.push(msg);
       criticalDefects.push(msg);
       fixes.push('Strip baked green turf pads from building/prop bases and render terrain-sampled ground skirts at runtime.');
+    }
+    if ((m.opaqueRatio ?? 1) >= 0.98 && (m.fftMetrics?.checkerboardSpikeRatio ?? 1) > 45.0) {
+      pillars.sharpnessAndArtifacts = 0;
+      const msg = `Baked transparency checkerboard grid detected via 2D FFT (spikeRatio=${m.fftMetrics.checkerboardSpikeRatio}, opaqueRatio=${m.opaqueRatio})`;
+      defects.push(msg);
+      criticalDefects.push(msg);
+      fixes.push('Export true alpha channel RGBA PNG/WebP instead of flattening onto a gray/white checkerboard background.');
     }
   }
 
@@ -809,10 +830,7 @@ export async function evaluateVisualOutput({
     if (!telemetry?.ok) {
       try {
         const { executeCommand } = await import('../../androidcli.mjs');
-        const fallbackSerial = devKey === 'note'
-          ? (process.env.ANDROID_NOTE_SERIAL || undefined)
-          : (process.env.ANDROID_PRIMARY_SERIAL || undefined);
-        telemetry = await executeCommand('ui-telemetry', { _: [], out: shotAbs, ...(fallbackSerial ? { serial: fallbackSerial } : {}) });
+        telemetry = await executeCommand('ui-telemetry', { _: [], out: shotAbs, serial: devKey === 'note' ? 'RF8N10S2R5L' : '192.168.1.7:5555' });
       } catch (err) {
         return {
           ok: false,
@@ -844,7 +862,7 @@ export async function evaluateVisualOutput({
       };
     }
 
-    const pixelMetrics = await runPythonForensics(shotAbs, 'design');
+    const pixelMetrics = await runImageForensics(shotAbs, 'design');
     const pillars = {
       layoutAndBounds: 20,
       touchAndAccessibility: 20,
@@ -1010,7 +1028,7 @@ export async function evaluateVisualOutput({
       await mobPage.screenshot({ path: mobileShotAbs });
       await mobCtx.close();
 
-      const pixelMetrics = await runPythonForensics(desktopShotAbs, 'design');
+      const pixelMetrics = await runImageForensics(desktopShotAbs, 'design');
 
       // Compute 5-pillar commercial UI score
       const pillars = {
@@ -1206,7 +1224,7 @@ export async function evaluateVisualOutput({
     }
   }
 
-  let metrics = await runPythonForensics(rasterPath, resolvedCategory);
+  let metrics = await runImageForensics(rasterPath, resolvedCategory);
   if (!metrics?.ok) {
     const rawBuf = await fs.readFile(rasterPath);
     const hdr = parseBasicImageHeader(rawBuf, path.extname(rasterPath).toLowerCase());

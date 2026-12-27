@@ -1,0 +1,12 @@
+[package]
+name = "mcp-media-glb"
+version = "1.4.0"
+edition = "2021"
+description = "Zero-dependency Win32 WIC 4K Image Forensics, Radix-2 2D FFT, Streaming PNG CRC32 & Binary glTF 2.0 (.glb) 3D Topology Auditor for Computer MCP"
+license = "Apache-2.0"
+
+[[bin]]
+name = "mcp-media-glb"
+path = "src/main.rs"
+
+[dependencies]

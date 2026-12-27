@@ -2,6 +2,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
 import { SKYLOS_CODE_EXTENSIONS, SKYLOS_EXCLUDED_DIRS, relativizeSkylosFile, execSkylosAnalyzerJson, runSkylosAudit } from './ide-skylos.mjs';
+import {
+  prewarmRustCodeIndexDaemon,
+  resetRustCodeIndexDaemon,
+  shutdownRustCodeIndexDaemon,
+  runRustCodeSearch,
+  runRustReadSymbol,
+  runRustFileOutline,
+  runRustRepoMap
+} from './rust-code-index.mjs';
+
+export { prewarmRustCodeIndexDaemon, resetRustCodeIndexDaemon, shutdownRustCodeIndexDaemon };
 
 export const SOURCE_EXTENSIONS = new Set([
   '.mjs', '.js', '.cjs', '.ts', '.tsx', '.jsx',
@@ -345,6 +356,10 @@ export async function analyzeCodeGraph({
       limit,
       jailedPath
     });
+  }
+  if (mode === 'repo_map' && root) {
+    const rustRepoMap = await runRustRepoMap(root, limit);
+    if (rustRepoMap) return rustRepoMap;
   }
   const files = await collectSourceFiles(root, jailedPath, 300);
   const fileData = new Map();
@@ -987,6 +1002,8 @@ export async function analyzeCodeGraph({
 export async function localCodeSearch({ root, query, limit = 5, jailedPath }) {
   if (!root || typeof query !== 'string' || !query.trim()) return [];
   const cleanQuery = query.trim();
+  const rustPassages = await runRustCodeSearch(root, cleanQuery, limit);
+  if (rustPassages) return rustPassages;
   const terms = cleanQuery.toLowerCase().split(/[^a-z0-9_$]+/).filter(t => t.length >= 2);
   if (!terms.length) terms.push(cleanQuery.toLowerCase());
   const files = await collectSourceFiles(root, jailedPath, 250);
@@ -1030,6 +1047,8 @@ export async function localCodeSearch({ root, query, limit = 5, jailedPath }) {
 }
 
 export async function extractLocalFileOutline(absPath, displayPath = path.basename(absPath)) {
+  const rustOutline = await runRustFileOutline(absPath, displayPath);
+  if (rustOutline?.handled) return rustOutline.outline;
   let stat;
   try {
     stat = await fs.stat(absPath);
@@ -1141,6 +1160,17 @@ export async function readSymbol({ root, symbol, path: relPath, context_lines = 
   }
   const cleanSymbol = symbol.trim();
   const contextLines = Math.max(0, Math.min(50, Number.isSafeInteger(context_lines) ? context_lines : 2));
+  if (relPath) {
+    const absRel = await jailedPath(root, relPath);
+    const stRel = await fs.stat(absRel);
+    if (stRel.isFile() && stRel.size <= 4 * 1024 * 1024) {
+      const rustRelRes = await runRustReadSymbol(root, cleanSymbol, relPath.replace(/\\/g, '/'), contextLines);
+      if (rustRelRes) return rustRelRes;
+    }
+  } else if (root) {
+    const rustRes = await runRustReadSymbol(root, cleanSymbol, '', contextLines);
+    if (rustRes) return rustRes;
+  }
   const candidates = relPath ? [relPath] : await collectSourceFiles(root, jailedPath);
 
   for (const candidate of candidates) {

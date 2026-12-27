@@ -1,10 +1,10 @@
 {
   "name": "gemini-local-bridge",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "private": false,
   "license": "MIT",
   "type": "module",
-  "description": "Gemini Local Bridge (GLB v0.0.2) — Multi-Account Cloud-to-Local MCP Framework with 4-Layer Time-Machine Conversation-Safe Undo, Shared-Workspace Concurrency, In-Page Live Steer Pill, Quick-Tunnel 429 Resilience, and Pluggable Coding Harnesses.",
+  "description": "Gemini Local Bridge (GLB v0.0.3) — Multi-Account Cloud-to-Local MCP Framework with Cloud Gemini Long-Task Endurance, Closed-Loop Smart-Planner v3.1, 5-Stage Zero-Dep Rust Hybrid Core, Reactive 3D Blender Co-Pilot, PersonaLoop v4.0 QA Swarm, and 4-Layer Time-Machine Undo.",
   "bin": {
     "glb-hq": "./hq-cli.mjs",
     "mcp-hq": "./hq-cli.mjs"
@@ -20,6 +20,7 @@
     "autostart:enable": "node scripts/register-autostart.mjs",
     "build:exe": "powershell -Command \"Set-Location cmd/runner; go build -ldflags '-s -w' -o ../../GeminiLocalBridge.exe .; Set-Location ../..\"",
     "test": "node --test tests/*.test.mjs",
+    "audit:longtask": "node scripts/long-task-endurance-audit.mjs",
     "smoke": "node scripts/smoke.mjs --fixture"
   },
   "engines": {

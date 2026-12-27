@@ -2,6 +2,28 @@
 
 All notable changes to **Gemini Local Bridge (`GLB`)** are documented in this file.
 
+## `v0.0.3` (2026-12-27 — Cloud Gemini Long-Task Endurance, 5-Stage Zero-Dep Rust Hybrid Core, Reactive 3D Blender Co-Pilot & PersonaLoop v4.0)
+
+### Cloud Gemini Long-Task Endurance & Closed-Loop Smart-Planner `v3.1` (`bridge.mjs`, `src/bridge/`, `src/mesh/`, `src/ide/`)
+- **`?profile=slim` 9-Tool Cloud Gemini Schema Diet (`~65%` Payload Reduction)**: Exposes the 9 core long-task tools (`batch_action`, `read_files`, `workspace_bootstrap`, `harness_skills`, `dsh_exec`, `dsh_ptc`, `native_job_status`, `task_follow_up`, `task_checkpoint`) with 1-call `economizer.action = "restore_tools"` dynamic expansion, and fixes `User-Agent: Google` handshakes bypassing explicit `?profile=slim` / `X-MCP-Client-Profile: slim` profiles.
+- **Per-Conversation Context Budget Isolation & Auto-Compaction `CONTINUATION_BRIEF.md`**: Replaces the bridge-wide global `sessionContextBytes` counter with LRU-capped per-conversation/session buckets (`conv:<id>` / `sess:<key>`) so concurrent Cloud Gemini tabs or background subagents never trigger false `[HANDOFF_RECOMMENDED]` / `[AUTO_COMPACTED]` banners in other chats, and auto-writes `.agents/CONTINUATION_BRIEF.md` on compaction for 1-call `workspace_bootstrap({ compact: true })` tab handoffs.
+- **Closed-Loop Per-Chat Skill Modulator `v3.1` (`src/mesh/smart-planner-catalog.mjs`, `src/ide/ide-subagents.mjs`)**: Upgrades the static v2.5 table to a phase-aware closed-loop modulator (`0–3` focal skills per turn, `COLD_SKILL_EVICT_TURNS = 3` cold eviction, empirical workspace outcome priors, `< 300 B` delta nudges, 3-rule `validateHarnessComponents` check, and clean $\mathcal{H}_0$ zero-prior resets ignoring completed `- [x] ... [DO]` checklist items).
+- **Session-Scoped `follow_up` Ownership, `104`-Job Ring Cap & Multi-Account Scheduler Endurance**: Scopes `liveNativeProcesses` and `liveNativeJobs` by `sessionKey` / `originConvId` so peer background jobs on a shared workspace never block another tab from completing `follow_up`; enforces the `104`-job ring cap on backgrounded Jev jobs and `persistNativeJobs()` to prevent restart crashes; adds `src/infra/ws-cursor-pool.mjs` (`16`-session WebSocket cursor ring), `/u/<n>/` multi-account scheduler wake URLs with zombie-run suppression (`plan_continue` preserved), `30s` async HQ directory metadata caching + `3`-strike peer hysteresis, and the 6-phase `npm run audit:longtask` (`scripts/long-task-endurance-audit.mjs`) endurance harness.
+
+### 5-Stage Zero-Dependency Win32 Rust Hybrid Architecture (`crates/`, `src/ide/`, `src/eval/`, `src/infra/`)
+- **Zero External Cargo Crates (`~1.44 MB` Total Native Footprint)**: Keeps Node.js 20+ `bridge.mjs` as the MCP JSON-RPC & V8 `dsh_ptc` isolate host while offloading CPU-, filesystem-, and Win32-heavy paths to 5 persistent Rust daemons with pure-Node automatic fallbacks:
+  1. `crates/mcp-runner`: Native Win32 Job Object supervisor (`-95%` binary size, `<1 MB` RSS).
+  2. `crates/mcp-fs-cas`: Multi-threaded NTFS scanner & Time-Machine CAS stager (`12.6x–14.4x` faster warm pre-exec, `-63%` Node RSS growth).
+  3. `crates/mcp-media-glb`: WIC 4K image forensics, Radix-2 2D FFT, Slice-by-4 PNG CRC32 (`21.8x–32.2x` faster), and IEEE-754 `f32`-welded glTF 2.0 `.glb` half-edge manifold auditing (`src/eval/rust-media-glb.mjs`).
+  4. `crates/mcp-code-index`: Persistent `FindFirstFileExW` polyglot symbol table, subword Okapi BM25, and 12-iteration PageRank `repo_map` (`32.7x–93.8x` faster `xerjProvider`, `src/ide/rust-code-index.mjs`).
+  5. `crates/mcp-host-guard`: Persistent `CreateToolhelp32Snapshot` delta CPU/RAM governor and stuck-modifier healer (`284x–499x` faster host snapshots, `src/infra/rust-host-guard.mjs`).
+
+### Reactive 3D Blender Co-Pilot Sidecar (`src/eval/blender-copilot.mjs`, `scripts/blender*.py`)
+- **First-Class `batch_action.blender_copilot` Sub-Command**: Warm headless Blender 4.x/5.x `--daemon` JSONL IPC sidecar (`scripts/blender-copilot-sidecar.py`), RAII `bmesh` + pairwise `BVHTree.overlap` spatial/ground-support auditor (`scripts/blender_scene_oracle.py`, `~4 ms` warm audit), pure-NumPy `1920×1440` 4-view orthographic + `3/4` isometric studio blueprint renderer (`scripts/blender_blueprint_renderer.py`), atomic `.blend` checkpoint rollback on script exceptions, configurable `MCP_THERMAL_GUARD_HOSTS` laptop thermal protection, and automatic `scopedMedia` registration.
+
+### PersonaLoop `v4.0` Offline Human-Behavior QA Swarm & Retention Hygiene (`src/eval/personaloop*.mjs`, `skills/personaloop*/`)
+- **18 Epistemic-Bounded Human Testing Agents (`Level 1–4`)**: Offline Shannon-Fitts kinematics, Hick decision load, jargon-comprehension stalls, rage-click modeling, `Run 1 vs Run 2` learnability, SUS scoring, and zero-overlap offline-font HTML/PNG reports across Web/Canvas/WebGL, Win32 desktop (`win32:`), Android (`android:`), and Godot 4 (`godot:`) targets, plus `.agents/` artifact retention hygiene (`src/infra/agents-retention.mjs`).
+
 ## `v0.0.2` (2026-12-22 — Audited Release Refresh)
 
 ### Unified In-Page Extension Control & Cross-Browser MV3 (`chrome-extension/`)

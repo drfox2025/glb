@@ -158,30 +158,7 @@ function parseSkillFrontmatter(markdown = '') {
 }
 
 const SESSION_SKILL_LIMIT = 256;
-const DEFAULT_PINNED_SKILLS = ['smart-planner'];
 const sessionSkillState = new Map();
-
-function ensurePinnedSkills(sessRec, canonical = []) {
-  if (!sessRec || !Array.isArray(canonical) || !canonical.length) return;
-  for (const pinName of DEFAULT_PINNED_SKILLS) {
-    const key = pinName.toLowerCase();
-    if (sessRec.active.has(key) || sessRec.unloaded.has(pinName)) continue;
-    const target = canonical.find(
-      s => s.name.toLowerCase() === key || s.folder.toLowerCase() === key
-    );
-    if (!target) continue;
-    sessRec.active.set(key, {
-      id: target.id,
-      name: target.name,
-      harness: target.harness,
-      tokensEst: target.tokensEst,
-      resources: new Set(),
-      loadedAt: Date.now(),
-      hits: 1,
-      pinned: true
-    });
-  }
-}
 
 function getOrCreateSessionSkills(sessionId = 'default') {
   const key = String(sessionId || 'default').trim() || 'default';
@@ -191,12 +168,92 @@ function getOrCreateSessionSkills(sessionId = 'default') {
       const oldest = sessionSkillState.keys().next().value;
       if (oldest !== undefined) sessionSkillState.delete(oldest);
     }
-    rec = { active: new Map(), unloaded: new Set(), updatedAt: Date.now() };
+    rec = { active: new Map(), modulated: new Map(), unloaded: new Set(), turnSeq: 0, lastPhase: 'explore', updatedAt: Date.now() };
     sessionSkillState.set(key, rec);
   } else {
+    if (!rec.modulated) rec.modulated = new Map();
+    if (typeof rec.turnSeq !== 'number') rec.turnSeq = 0;
     rec.updatedAt = Date.now();
   }
   return { key, rec };
+}
+
+export const COLD_SKILL_EVICT_TURNS = 3;
+
+export function modulateSessionSkills({
+  sessionId = 'default',
+  recommended = [],
+  promotedGates = [],
+  phase = 'explore',
+  maxFocal = 3,
+  coldEvictTurns = COLD_SKILL_EVICT_TURNS
+} = {}) {
+  const { key, rec } = getOrCreateSessionSkills(sessionId);
+  rec.turnSeq += 1;
+  rec.lastPhase = phase;
+  const nowTurn = rec.turnSeq;
+  const targetNames = [...new Set([...(recommended || []), ...(promotedGates || [])])];
+  const targetLower = new Set(targetNames.map((n) => String(n).toLowerCase()));
+  const autoActivated = [];
+  const autoEvicted = [];
+
+  for (const name of targetNames) {
+    const low = String(name).toLowerCase();
+    const prevMod = rec.modulated.get(low);
+    if (prevMod) {
+      prevMod.lastMatchedTurn = nowTurn;
+      prevMod.phase = phase;
+    } else {
+      rec.modulated.set(low, { name, loadedTurn: nowTurn, lastMatchedTurn: nowTurn, phase });
+      autoActivated.push(name);
+    }
+    const prevAct = rec.active.get(low);
+    if (prevAct) {
+      prevAct.lastMatchedTurn = nowTurn;
+    }
+    rec.unloaded.delete(name);
+  }
+
+  for (const [low, entry] of [...rec.modulated.entries()]) {
+    if (!targetLower.has(low) && nowTurn - (entry.lastMatchedTurn || 0) >= coldEvictTurns) {
+      rec.modulated.delete(low);
+      rec.unloaded.add(entry.name);
+      autoEvicted.push(entry.name);
+    }
+  }
+  for (const [low, entry] of [...rec.active.entries()]) {
+    if (entry.pinned) continue;
+    const lastTurn = typeof entry.lastMatchedTurn === 'number' ? entry.lastMatchedTurn : nowTurn;
+    if (!targetLower.has(low) && nowTurn - lastTurn >= coldEvictTurns) {
+      rec.active.delete(low);
+      rec.unloaded.add(entry.name);
+      if (!autoEvicted.includes(entry.name)) autoEvicted.push(entry.name);
+    }
+  }
+
+  const effCap = Math.max(1, Number(maxFocal) || 3) + (promotedGates?.length || 0);
+  if (rec.modulated.size > effCap) {
+    const candidates = [...rec.modulated.entries()]
+      .filter(([low]) => !targetLower.has(low))
+      .sort((a, b) => (a[1].lastMatchedTurn || 0) - (b[1].lastMatchedTurn || 0));
+    while (rec.modulated.size > effCap && candidates.length > 0) {
+      const [evLow, evEntry] = candidates.shift();
+      rec.modulated.delete(evLow);
+      rec.unloaded.add(evEntry.name);
+      if (!autoEvicted.includes(evEntry.name)) autoEvicted.push(evEntry.name);
+    }
+  }
+
+  const workingSet = [...rec.modulated.values()].map((m) => m.name);
+  return {
+    sessionId: key,
+    turnSeq: nowTurn,
+    phase,
+    workingSet,
+    autoActivated,
+    autoEvicted,
+    activeDirectives: getSkillMicroDirectives(autoActivated)
+  };
 }
 
 export function clearSessionSkills(sessionId) {
@@ -213,11 +270,23 @@ export function getSessionSkillSnapshot(sessionId = 'default') {
   const key = String(sessionId || 'default').trim() || 'default';
   const rec = sessionSkillState.get(key);
   if (!rec) {
-    return { sessionId: key, activeCount: 0, totalActiveTokensEst: 0, activeSkills: [], unloadedSkills: [] };
+    return {
+      sessionId: key,
+      alwaysOnRouter: ALWAYS_ON_SMART_PLANNER_META,
+      activeCount: 0,
+      totalActiveTokensEst: 0,
+      activeSkills: [],
+      modulatedWorkingSet: [],
+      turnSeq: 0,
+      lastPhase: 'explore',
+      unloadedSkills: []
+    };
   }
   const items = [...rec.active.values()];
+  const modulatedNames = rec.modulated ? [...rec.modulated.values()].map((m) => m.name) : [];
   return {
     sessionId: key,
+    alwaysOnRouter: ALWAYS_ON_SMART_PLANNER_META,
     activeCount: items.length,
     totalActiveTokensEst: items.reduce((sum, s) => sum + (s.tokensEst || 0), 0),
     activeSkills: items.map(s => ({
@@ -226,8 +295,11 @@ export function getSessionSkillSnapshot(sessionId = 'default') {
       tokensEst: s.tokensEst,
       loadedResources: [...s.resources],
       hits: s.hits,
-      pinned: Boolean(s.pinned)
+      lastMatchedTurn: s.lastMatchedTurn ?? rec.turnSeq ?? 0
     })),
+    modulatedWorkingSet: modulatedNames,
+    turnSeq: rec.turnSeq || 0,
+    lastPhase: rec.lastPhase || 'explore',
     unloadedSkills: [...rec.unloaded]
   };
 }
@@ -261,7 +333,14 @@ function dedupeDiscoveredSkills(discovered = []) {
   return [...byName.values()].map(({ _rank, ...rest }) => rest);
 }
 
-import { SMART_PLANNER_RULES, SMART_PLANNER_PURPOSE_INDEX, explainSkillSelection } from '../mesh/smart-planner-catalog.mjs';
+import {
+  SMART_PLANNER_RULES,
+  SMART_PLANNER_PURPOSE_INDEX,
+  ALWAYS_ON_SMART_PLANNER_META,
+  explainSkillSelection,
+  evaluateSmartPlannerSuggestion,
+  getSkillMicroDirectives
+} from '../mesh/smart-planner-catalog.mjs';
 
 export async function getHarnessSkillRoots(workspaceRoot) {
   const home = os.homedir();
@@ -382,54 +461,36 @@ export async function manageHarnessSkills({
 
   const canonical = dedupeDiscoveredSkills(discovered);
   const { key: sessKey, rec: sessRec } = getOrCreateSessionSkills(sessionId);
-  ensurePinnedSkills(sessRec, canonical);
 
   if (action === 'active') {
     return { action: 'active', ...getSessionSkillSnapshot(sessKey) };
   }
 
   if (action === 'clear') {
-    const clearedNames = [];
-    const pinnedRetained = [];
-    for (const [k, v] of [...sessRec.active.entries()]) {
-      if (v.pinned && !forceReload) {
-        pinnedRetained.push(v.name);
-        continue;
-      }
-      clearedNames.push(v.name);
-      sessRec.unloaded.add(v.name);
-      sessRec.active.delete(k);
-    }
-    return {
-      action: 'clear',
-      sessionId: sessKey,
-      clearedCount: clearedNames.length,
-      unloaded: clearedNames,
-      pinnedRetained,
-      activeSkills: [...sessRec.active.values()].map(s => s.name)
-    };
+    const clearedNames = [...sessRec.active.values()].map(s => s.name);
+    for (const nm of clearedNames) sessRec.unloaded.add(nm);
+    sessRec.active.clear();
+    if (sessRec.modulated) sessRec.modulated.clear();
+    return { action: 'clear', sessionId: sessKey, clearedCount: clearedNames.length, unloaded: clearedNames, activeSkills: [] };
   }
 
   if (action === 'unload') {
+    const cleanReqName = s => String(s || '').replace(/^[\s"'[\]]+|[\s"'[\]]+$/g, '').trim();
     const requested = [
-      ...(typeof skill === 'string' ? skill.split(',').map(s => s.trim()).filter(Boolean) : []),
-      ...(Array.isArray(skills) ? skills.map(s => String(s || '').trim()).filter(Boolean) : [])
+      ...(typeof skill === 'string' ? skill.split(',').map(cleanReqName).filter(Boolean) : []),
+      ...(Array.isArray(skills) ? skills.map(cleanReqName).filter(Boolean) : [])
     ];
     if (!requested.length) throw Error('harness_skills unload requires skill or skills');
     if (requested.includes('*') || requested.includes('all')) {
-      return await manageHarnessSkills({ root, action: 'clear', sessionId: sessKey, forceReload });
+      return await manageHarnessSkills({ root, action: 'clear', sessionId: sessKey });
     }
     const unloaded = [];
-    const pinnedRetained = [];
     let tokensFreedEst = 0;
     for (const reqName of requested) {
       const low = reqName.toLowerCase();
+      if (sessRec.modulated?.has(low)) sessRec.modulated.delete(low);
       for (const [k, v] of [...sessRec.active.entries()]) {
         if (k === low || v.name.toLowerCase() === low || v.id.toLowerCase() === low || k.includes(low)) {
-          if (v.pinned && !forceReload) {
-            pinnedRetained.push(v.name);
-            continue;
-          }
           tokensFreedEst += v.tokensEst || 0;
           unloaded.push(v.name);
           sessRec.unloaded.add(v.name);
@@ -441,7 +502,6 @@ export async function manageHarnessSkills({
       action: 'unload',
       sessionId: sessKey,
       unloaded,
-      ...(pinnedRetained.length ? { pinnedRetained } : {}),
       tokensFreedEst,
       activeSkills: [...sessRec.active.values()].map(s => s.name),
       subagentAutoUnloadTip: 'Delegate one-off heavy specialist tasks via subagent_exec({ agent: "codex" | "agy", skills: ["<skill>"], prompt: "..." }) for zero main-context token retention.'
@@ -465,21 +525,25 @@ export async function manageHarnessSkills({
           .map(e => `references/${e.name}`);
       } catch {}
       const catEntry = SMART_PLANNER_PURPOSE_INDEX[s.name] || SMART_PLANNER_PURPOSE_INDEX[s.name.toLowerCase()] || null;
+      const rawPurpose = catEntry?.purpose || s.description;
+      const compactPurpose = rawPurpose.length <= 115 ? rawPurpose : rawPurpose.slice(0, 114).replace(/\s+\S*$/, '') + '…';
+      const compactSummary = s.description.length <= 110 ? s.description : s.description.slice(0, 109).replace(/\s+\S*$/, '') + '…';
       return {
         name: s.name,
         harness: s.harness,
         category: catEntry?.category || 'general',
-        purpose: catEntry?.purpose || (s.description.length <= 160 ? s.description : s.description.slice(0, 159).replace(/\s+\S*$/, '') + '…'),
+        purpose: compactPurpose,
         tokensEst: s.tokensEst,
         activeInSession: sessRec.active.has(s.name.toLowerCase()),
-        shards,
-        chainsTo: s.chainsTo?.length ? s.chainsTo : (catEntry?.chainsTo || []),
-        summary: s.description.length <= 140 ? s.description : s.description.slice(0, 139).replace(/\s+\S*$/, '') + '…'
+        shards: shards.slice(0, 5),
+        chainsTo: (s.chainsTo?.length ? s.chainsTo : (catEntry?.chainsTo || [])).slice(0, 3),
+        summary: compactSummary
       };
     }));
     return {
       action: 'catalog',
       sessionId: sessKey,
+      alwaysOnRouter: ALWAYS_ON_SMART_PLANNER_META,
       universalSharedLibrary: true,
       totalCanonical: scopedPool.length,
       totalAcrossAllHarnesses: canonical.length,
@@ -490,43 +554,27 @@ export async function manageHarnessSkills({
 
   if (action === 'route') {
     const intentText = String(query || skill || '').trim();
-    const recSet = new Set();
-    const defSet = new Set();
+    let planHint = '';
+    if (!intentText && root) {
+      try {
+        planHint = (await fs.readFile(path.join(root, 'TASK_PLAN.md'), 'utf8')).slice(0, 600);
+      } catch {}
+    }
+    const wsLabel = root ? path.basename(path.resolve(root)) : '';
+    const activeNames = [...sessRec.active.values()].map(s => s.name);
     const byLower = new Map(canonical.map(s => [s.name.toLowerCase(), s]));
-    for (const rule of SMART_PLANNER_RULES) {
-      if (rule.re.test(intentText)) {
-        for (const p of rule.primary) {
-          const hit = byLower.get(p.toLowerCase());
-          if (hit) recSet.add(hit.name);
-        }
-        for (const d of rule.deferred) {
-          const hit = byLower.get(d.toLowerCase());
-          if (hit && !recSet.has(hit.name)) defSet.add(hit.name);
-        }
-      }
-    }
-    for (const s of canonical) {
-      const nLow = s.name.toLowerCase();
-      if (nLow.length < 3 && !(nLow === 'uv' && /\buv\s+(?:pip|run|venv|sync|lock|init|tool)\b/i.test(intentText))) continue;
-      const escaped = nLow.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      if (new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`, 'i').test(intentText)) {
-        recSet.add(s.name);
-      }
-    }
-    if (!recSet.size && intentText) {
-      const terms = intentText.toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length >= 3);
-      const scored = canonical.map(s => {
-        const hay = `${s.name} ${s.folder} ${s.description}`.toLowerCase();
-        const score = terms.reduce((acc, t) => acc + (hay.includes(t) ? (s.name.toLowerCase().includes(t) ? 3 : 1) : 0), 0);
-        return { s, score };
-      }).filter(x => x.score >= 2).sort((a, b) => b.score - a.score);
-      for (const item of scored.slice(0, 2)) recSet.add(item.s.name);
-    }
-    const recommended = [...recSet].slice(0, 6);
-    const deferredGates = [...defSet].filter(d => !recSet.has(d));
-    const alreadyActive = recommended.filter(n => sessRec.active.has(n.toLowerCase()));
-    const deltaToLoad = recommended.filter(n => !sessRec.active.has(n.toLowerCase()));
-    const { recommendedDetails, disambiguationHints } = explainSkillSelection(recommended, intentText);
+    const evalOut = evaluateSmartPlannerSuggestion({
+      query: intentText,
+      workspace: wsLabel,
+      activeGoal: planHint,
+      activeSkills: activeNames,
+      canonicalSkills: canonical
+    });
+    const recommended = evalOut.recommended;
+    const deferredGates = evalOut.deferredGates;
+    const alreadyActive = evalOut.alreadyActive;
+    const deltaToLoad = evalOut.deltaToActivate;
+    const { recommendedDetails, disambiguationHints } = explainSkillSelection(recommended, intentText || evalOut.inferredSignal);
     const subagentCandidates = recommended
       .map(n => byLower.get(n.toLowerCase()))
       .filter(s => s && s.tokensEst >= 1500)
@@ -534,15 +582,20 @@ export async function manageHarnessSkills({
     const out = {
       action: 'route',
       sessionId: sessKey,
+      alwaysOnRouter: ALWAYS_ON_SMART_PLANNER_META,
       query: intentText,
+      inferredFromContext: !intentText && Boolean(evalOut.inferredSignal),
       recommended,
       recommendedDetails,
       disambiguationHints,
       deferredGates,
       alreadyActive,
       deltaToLoad,
+      activateMcp: evalOut.activateMcp,
+      activateCloud: evalOut.activateCloud,
+      userFacingSuggestion: evalOut.userFacingSuggestion,
       subagentCandidates,
-      activeSkills: [...sessRec.active.values()].map(s => s.name)
+      activeSkills: activeNames
     };
     if (autoLoad && deltaToLoad.length > 0) {
       out.loaded = await manageHarnessSkills({
@@ -658,8 +711,9 @@ export async function manageHarnessSkills({
         tokensEst: target.tokensEst,
         resources: resSet,
         loadedAt: Date.now(),
-        hits: existingRec ? existingRec.hits + 1 : 1,
-        pinned: Boolean(existingRec?.pinned || DEFAULT_PINNED_SKILLS.includes(normKey))
+        loadedTurn: sessRec.turnSeq || 0,
+        lastMatchedTurn: sessRec.turnSeq || 0,
+        hits: existingRec ? existingRec.hits + 1 : 1
       });
       loadedItems.push({
         action: 'load',

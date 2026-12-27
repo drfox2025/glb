@@ -253,7 +253,7 @@ export function computeVisualFrameDiff(prevBuf, nextBuf, roiBounds = null) {
   }
 }
 
-// Compact 5x7 ASCII bitmap font for crisp zero-dependency HUD labels on trace PNGs
+// Full 95-glyph printable ASCII 5x7 bitmap font + Unicode diacritic folding so HUD banners never drop punctuation or Vietnamese names
 const FONT_5X7 = {
   'A': [0x0e,0x11,0x11,0x1f,0x11,0x11,0x11], 'B': [0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e],
   'C': [0x0e,0x11,0x10,0x10,0x10,0x11,0x0e], 'D': [0x1e,0x11,0x11,0x11,0x11,0x11,0x1e],
@@ -273,12 +273,36 @@ const FONT_5X7 = {
   '4': [0x02,0x06,0x0a,0x12,0x1f,0x02,0x02], '5': [0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e],
   '6': [0x06,0x08,0x10,0x1e,0x11,0x11,0x0e], '7': [0x1f,0x01,0x02,0x04,0x08,0x08,0x08],
   '8': [0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e], '9': [0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c],
-  ':': [0x00,0x04,0x04,0x00,0x04,0x04,0x00], '=': [0x00,0x00,0x1f,0x00,0x1f,0x00,0x00],
-  '-': [0x00,0x00,0x00,0x1f,0x00,0x00,0x00], '_': [0x00,0x00,0x00,0x00,0x00,0x00,0x1f],
-  '.': [0x00,0x00,0x00,0x00,0x00,0x0c,0x0c], '|': [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
+  ':': [0x00,0x04,0x04,0x00,0x04,0x04,0x00], ';': [0x00,0x04,0x04,0x00,0x04,0x04,0x08],
+  '=': [0x00,0x00,0x1f,0x00,0x1f,0x00,0x00], '-': [0x00,0x00,0x00,0x1f,0x00,0x00,0x00],
+  '_': [0x00,0x00,0x00,0x00,0x00,0x00,0x1f], '.': [0x00,0x00,0x00,0x00,0x00,0x0c,0x0c],
+  ',': [0x00,0x00,0x00,0x00,0x00,0x04,0x08], '|': [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
   '+': [0x00,0x04,0x04,0x1f,0x04,0x04,0x00], '%': [0x18,0x19,0x02,0x04,0x08,0x13,0x03],
-  '/': [0x01,0x02,0x02,0x04,0x08,0x08,0x10], ' ': [0x00,0x00,0x00,0x00,0x00,0x00,0x00]
+  '/': [0x01,0x02,0x02,0x04,0x08,0x08,0x10], '\\': [0x10,0x08,0x08,0x04,0x02,0x02,0x01],
+  '(': [0x02,0x04,0x08,0x08,0x08,0x04,0x02], ')': [0x08,0x04,0x02,0x02,0x02,0x04,0x08],
+  '[': [0x0e,0x08,0x08,0x08,0x08,0x08,0x0e], ']': [0x0e,0x02,0x02,0x02,0x02,0x02,0x0e],
+  '{': [0x06,0x04,0x04,0x08,0x04,0x04,0x06], '}': [0x0c,0x04,0x04,0x02,0x04,0x04,0x0c],
+  '<': [0x02,0x04,0x08,0x10,0x08,0x04,0x02], '>': [0x08,0x04,0x02,0x01,0x02,0x04,0x08],
+  '!': [0x04,0x04,0x04,0x04,0x04,0x00,0x04], '?': [0x0e,0x11,0x01,0x02,0x04,0x00,0x04],
+  '#': [0x0a,0x0a,0x1f,0x0a,0x1f,0x0a,0x0a], '$': [0x04,0x0f,0x14,0x0e,0x05,0x1e,0x04],
+  '&': [0x0c,0x12,0x14,0x08,0x15,0x12,0x0d], '*': [0x00,0x04,0x15,0x0e,0x15,0x04,0x00],
+  '@': [0x0e,0x11,0x17,0x15,0x17,0x10,0x0e], '^': [0x04,0x0a,0x11,0x00,0x00,0x00,0x00],
+  '~': [0x00,0x00,0x08,0x15,0x02,0x00,0x00], '\'': [0x04,0x04,0x08,0x00,0x00,0x00,0x00],
+  '"': [0x0a,0x0a,0x00,0x00,0x00,0x00,0x00], '`': [0x08,0x04,0x00,0x00,0x00,0x00,0x00],
+  ' ': [0x00,0x00,0x00,0x00,0x00,0x00,0x00]
 };
+
+export function normalizeHudAscii(str) {
+  return String(str || '')
+    .replace(/[đĐ]/g, 'D')
+    .replace(/→|⇒/g, '->')
+    .replace(/[•·]/g, '*')
+    .replace(/[–—]/g, '-')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toUpperCase()
+    .replace(/[^\x20-\x7E]/g, '?');
+}
 
 function blendPx(rgba, w, h, x, y, r, g, b, alpha = 1.0) {
   const ix = Math.round(x);
@@ -293,10 +317,10 @@ function blendPx(rgba, w, h, x, y, r, g, b, alpha = 1.0) {
 }
 
 function drawText5x7(rgba, w, h, text, x0, y0, scale, color) {
-  const upper = String(text || '').toUpperCase();
+  const upper = normalizeHudAscii(text);
   let cx = x0;
   for (const ch of upper) {
-    const rows = FONT_5X7[ch] || FONT_5X7[' '];
+    const rows = FONT_5X7[ch] || FONT_5X7['?'];
     for (let ry = 0; ry < 7; ry++) {
       const mask = rows[ry];
       for (let rx = 0; rx < 5; rx++) {
@@ -342,72 +366,113 @@ function drawSegment(rgba, w, h, x1, y1, x2, y2, r, g, b, alpha = 0.78, thick = 
 export function renderTrajectoryOverlayPng(basePngBuf, actionTrace = [], summary = {}) {
   const { width: w, height: h, rgba } = decodePngRgba(basePngBuf);
 
-  // 1. Draw trajectory arcs first
+  // 1. Draw pointer/drag trajectory arcs onto the app viewport
   for (const step of actionTrace) {
     const pts = step.trajectorySample || [];
+    const isDrag = step.type === 'drag_slider' || step.type === 'drag_canvas';
+    const rCol = isDrag ? 168 : 37;
+    const gCol = isDrag ? 85 : 117;
+    const bCol = isDrag ? 247 : 252;
     for (let i = 1; i < pts.length; i++) {
-      drawSegment(rgba, w, h, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, 37, 117, 252, 0.62, 1.5);
+      drawSegment(rgba, w, h, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, rCol, gCol, bCol, 0.66, isDrag ? 2.1 : 1.5);
     }
   }
 
-  // 2. Draw click / dead-click / rage-click markers
+  // 2. Radial 8-octant callout de-collider so nearby or repeated clicks/rage-clicks never overlap numbered badges
+  const placedBadges = [];
+  const octants = [
+    [1, -1], [1, 0.35], [-1, -1], [-1, 0.35],
+    [0, -1.25], [0, 1.25], [1.25, 0], [-1.25, 0]
+  ];
   for (let idx = 0; idx < actionTrace.length; idx++) {
     const step = actionTrace[idx];
     if (typeof step.x !== 'number' || typeof step.y !== 'number') continue;
-    if (step.rageClicks > 0 || step.deadClick) {
-      drawDisc(rgba, w, h, step.x, step.y, 24, 239, 68, 68, 0.85, true, 3.0);
-      drawDisc(rgba, w, h, step.x, step.y, 13, 220, 38, 38, 0.92, false);
-    } else if (step.hesitationMs > 1100) {
-      drawDisc(rgba, w, h, step.x, step.y, 19, 245, 158, 11, 0.80, true, 2.5);
-      drawDisc(rgba, w, h, step.x, step.y, 12, 16, 185, 129, 0.92, false);
+    const ix = Math.max(8, Math.min(w - 8, step.x));
+    const iy = Math.max(8, Math.min(h - 8, step.y));
+    const isError = step.rageClicks > 0 || step.deadClick;
+    const isSlow = !isError && (step.hesitationMs > 1100 || step.jargonStallMs > 0);
+
+    // Crisp exact impact pin at (ix, iy)
+    drawDisc(rgba, w, h, ix, iy, 4.5, isError ? 239 : 16, isError ? 68 : 185, isError ? 68 : 129, 0.95, false);
+
+    let bx = ix;
+    let by = iy;
+    const minSep = 28;
+    const collides = (cx, cy) => placedBadges.some(p => Math.hypot(p.x - cx, p.y - cy) < minSep);
+    if (collides(bx, by)) {
+      let resolved = false;
+      for (const rad of [32, 48, 64]) {
+        for (const [ox, oy] of octants) {
+          const candX = Math.max(16, Math.min(w - 16, Math.round(ix + ox * rad)));
+          const candY = Math.max(16, Math.min(h - 16, Math.round(iy + oy * rad)));
+          if (!collides(candX, candY)) {
+            bx = candX;
+            by = candY;
+            resolved = true;
+            break;
+          }
+        }
+        if (resolved) break;
+      }
+    }
+    placedBadges.push({ x: bx, y: by });
+
+    if (Math.hypot(bx - ix, by - iy) > 6) {
+      drawSegment(rgba, w, h, ix, iy, bx, by, 255, 255, 255, 0.88, 1.4);
+      drawSegment(rgba, w, h, ix, iy, bx, by, isError ? 220 : 15, isError ? 38 : 23, isError ? 38 : 42, 0.82, 0.9);
+    }
+
+    if (isError) {
+      drawDisc(rgba, w, h, bx, by, 18, 239, 68, 68, 0.86, true, 2.5);
+      drawDisc(rgba, w, h, bx, by, 12.5, 220, 38, 38, 0.95, false);
+    } else if (isSlow) {
+      drawDisc(rgba, w, h, bx, by, 16.5, 245, 158, 11, 0.85, true, 2.4);
+      drawDisc(rgba, w, h, bx, by, 12, 16, 185, 129, 0.94, false);
     } else {
-      drawDisc(rgba, w, h, step.x, step.y, 12, 16, 185, 129, 0.92, false);
+      drawDisc(rgba, w, h, bx, by, 12, 16, 185, 129, 0.94, false);
     }
     const label = String(idx + 1);
-    drawText5x7(rgba, w, h, label, step.x - label.length * 3 + 1, step.y - 3, 1, [255, 255, 255]);
+    drawText5x7(rgba, w, h, label, bx - label.length * 3 + 1, by - 3, 1, [255, 255, 255]);
   }
 
-  // 3. Draw high-contrast HUD banner at top of viewport (auto-wraps cleanly on narrow mobile viewports)
+  // 3. Place HUD telemetry header in the dedicated outer top mat so 0% of the app's own top navbar is occluded!
   const scale = w >= 900 ? 2 : 1;
-  const maxCols = Math.max(20, Math.floor((w - 28) / (6 * scale)));
-  const lineA = `PERSONALOOP ${summary.personaId || 'USER'} | SEED:${summary.seed ?? 42}`;
+  const padX = Math.max(20, Math.round(w * 0.045));
+  const padBottom = Math.max(20, Math.round(h * 0.045));
+  const outW = w + padX * 2;
+  const maxCols = Math.max(24, Math.floor((outW - padX * 2) / (6 * scale)));
+  const lineA = `PERSONALOOP V4 ${summary.personaId || 'USER'} | SEED:${summary.seed ?? 42}`;
   const lineB = `STEPS:${actionTrace.length} | DEAD:${summary.deadClicks ?? 0} | RAGE:${summary.rageClickBursts ?? 0} | SUS:${summary.susScore ?? 0}`;
   const fullHud = `${lineA} | ${lineB}`;
   const hudLines = fullHud.length <= maxCols ? [fullHud] : [lineA.slice(0, maxCols), lineB.slice(0, maxCols)];
   const linePitch = 10 * scale;
-  const bannerH = Math.min(h, hudLines.length * linePitch + 10 * scale);
-  for (let y = 0; y < bannerH; y++) {
-    for (let x = 0; x < w; x++) {
-      blendPx(rgba, w, h, x, y, 12, 18, 30, 0.90);
-    }
-  }
-  for (let li = 0; li < hudLines.length; li++) {
-    drawText5x7(rgba, w, h, hudLines[li], 14, 6 * scale + li * linePitch, scale, [255, 255, 255]);
-  }
+  const bannerH = hudLines.length * linePitch + 12 * scale;
+  const padTop = Math.max(bannerH + 10, Math.round(h * 0.05));
+  const outH = h + padTop + padBottom;
 
-  // 4. Composite onto >=4.5% calm studio safe-margin mat so outer 2% border never bleeds
-  const padX = Math.max(20, Math.round(w * 0.05));
-  const padY = Math.max(20, Math.round(h * 0.05));
-  const outW = w + padX * 2;
-  const outH = h + padY * 2;
   const framed = new Uint8Array(outW * outH * 4);
   for (let i = 0; i < outW * outH * 4; i += 4) {
-    framed[i] = 24;
-    framed[i + 1] = 28;
-    framed[i + 2] = 38;
+    framed[i] = 18;
+    framed[i + 1] = 23;
+    framed[i + 2] = 34;
     framed[i + 3] = 255;
   }
-  for (let x = padX - 1; x <= padX + w; x++) {
-    blendPx(framed, outW, outH, x, padY - 1, 56, 66, 88, 1.0);
-    blendPx(framed, outW, outH, x, padY + h, 56, 66, 88, 1.0);
+
+  for (let li = 0; li < hudLines.length; li++) {
+    drawText5x7(framed, outW, outH, hudLines[li], padX, 7 * scale + li * linePitch, scale, [248, 250, 252]);
   }
-  for (let y = padY - 1; y <= padY + h; y++) {
-    blendPx(framed, outW, outH, padX - 1, y, 56, 66, 88, 1.0);
-    blendPx(framed, outW, outH, padX + w, y, 56, 66, 88, 1.0);
+
+  for (let x = padX - 1; x <= padX + w; x++) {
+    blendPx(framed, outW, outH, x, padTop - 1, 71, 85, 105, 1.0);
+    blendPx(framed, outW, outH, x, padTop + h, 71, 85, 105, 1.0);
+  }
+  for (let y = padTop - 1; y <= padTop + h; y++) {
+    blendPx(framed, outW, outH, padX - 1, y, 71, 85, 105, 1.0);
+    blendPx(framed, outW, outH, padX + w, y, 71, 85, 105, 1.0);
   }
   for (let y = 0; y < h; y++) {
     const srcOff = y * w * 4;
-    const dstOff = ((y + padY) * outW + padX) * 4;
+    const dstOff = ((y + padTop) * outW + padX) * 4;
     framed.set(rgba.subarray(srcOff, srcOff + w * 4), dstOff);
   }
 

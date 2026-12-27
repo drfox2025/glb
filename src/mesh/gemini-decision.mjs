@@ -1140,6 +1140,92 @@ function buildPdfProcessing({ pages = '', layers = '' } = {}) {
   return Object.keys(pageOptions).length ? { page_options: pageOptions } : undefined;
 }
 
+const DEFAULT_DECISION_CACHE_PATH = path.join(path.dirname(DEFAULT_LEDGER_PATH), 'decision-audit-cache.json');
+const DEFAULT_DECISION_CACHE_TTL_MS = Math.max(60_000, Number(process.env.GEMINI_DECISION_CACHE_TTL_MS || 24 * 60 * 60 * 1000));
+const MAX_DECISION_CACHE_ENTRIES = 500;
+const inMemoryDecisionCache = new Map();
+
+function stableCanonicalStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableCanonicalStringify).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableCanonicalStringify(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+export function computeDecisionRequestFingerprint({
+  model = GEMINI_DECISION_MODEL,
+  preset = '',
+  subjectHash = '',
+  evidenceHashes = [],
+  prevStepMeta = null,
+  stepGoal = '',
+  resolvedTargetRes = '',
+  resolvedEvRes = '',
+  pdfProcessing = undefined,
+  questions = {},
+  minScore = 85,
+  minConfidence = 0.70
+} = {}) {
+  const payload = {
+    v: '2.2',
+    model: String(model || ''),
+    preset: String(preset || ''),
+    subjectHash: String(subjectHash || ''),
+    evidence: (evidenceHashes || []).map((e) => ({ file: e.file, sha256: e.sha256, bytes: e.bytes })),
+    prevStep: prevStepMeta ? { file: prevStepMeta.file, sha256: prevStepMeta.sha256, bytes: prevStepMeta.bytes } : null,
+    stepGoal: String(stepGoal || '').trim(),
+    resolvedTargetRes: String(resolvedTargetRes || ''),
+    resolvedEvRes: String(resolvedEvRes || ''),
+    pdfProcessing: pdfProcessing || null,
+    questions,
+    minScore,
+    minConfidence
+  };
+  return crypto.createHash('sha256').update(stableCanonicalStringify(payload), 'utf8').digest('hex');
+}
+
+function loadDecisionCache(cachePath = DEFAULT_DECISION_CACHE_PATH) {
+  const resolved = path.resolve(cachePath);
+  let store = inMemoryDecisionCache.get(resolved);
+  if (!store) {
+    store = {};
+    try {
+      if (fs.existsSync(resolved)) {
+        const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) store = parsed;
+      }
+    } catch {}
+    inMemoryDecisionCache.set(resolved, store);
+  }
+  return store;
+}
+
+function saveDecisionCache(store, cachePath = DEFAULT_DECISION_CACHE_PATH) {
+  const resolved = path.resolve(cachePath);
+  const keys = Object.keys(store);
+  if (keys.length > MAX_DECISION_CACHE_ENTRIES) {
+    keys
+      .sort((a, b) => (store[a]?.storedAtMs || 0) - (store[b]?.storedAtMs || 0))
+      .slice(0, keys.length - MAX_DECISION_CACHE_ENTRIES)
+      .forEach((k) => { delete store[k]; });
+  }
+  try {
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    const tmp = `${resolved}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2) + '\n', 'utf8');
+    fs.renameSync(tmp, resolved);
+  } catch {
+    // Non-fatal if cache path is read-only
+  }
+}
+
+export function auditFileCacheClear(cachePath = DEFAULT_DECISION_CACHE_PATH) {
+  const resolved = path.resolve(cachePath);
+  inMemoryDecisionCache.delete(resolved);
+  try { fs.rmSync(resolved, { force: true }); } catch {}
+}
+
 export async function auditFile(filePath, {
   preset = 'auto',
   evidencePaths = [],
@@ -1153,6 +1239,12 @@ export async function auditFile(filePath, {
   pages = '',
   layers = '',
   logLedger = true,
+  ledgerPath = DEFAULT_LEDGER_PATH,
+  useCache = true,
+  force = false,
+  cachePath = DEFAULT_DECISION_CACHE_PATH,
+  cacheTtlMs = DEFAULT_DECISION_CACHE_TTL_MS,
+  decisionRunner = createDecision,
   model = GEMINI_DECISION_MODEL,
   apiKey = '',
   timeoutMs = 25000
@@ -1176,17 +1268,72 @@ export async function auditFile(filePath, {
   const resolvedTargetRes = resolution || (isSculptPreset ? 'high' : 'medium');
   const resolvedEvRes = evidenceResolution || (isSculptPreset ? 'high' : 'low');
 
-  const blocks = [];
-  if (stepGoal && String(stepGoal).trim()) {
-    blocks.push({ type: 'text', text: `=== STEP GOAL / DESIGN BRIEF ===\n${String(stepGoal).trim()}\n` });
-  }
-
   const evidenceHashes = [];
+  const absEvidencePaths = [];
   for (const evPath of evidencePaths) {
     const absEv = path.resolve(evPath);
     if (!fs.existsSync(absEv)) throw new Error(`Evidence file not found: ${absEv}`);
     const evHash = sha256File(absEv);
     evidenceHashes.push({ file: path.basename(absEv), sha256: evHash.sha256, bytes: evHash.bytes });
+    absEvidencePaths.push(absEv);
+  }
+
+  let prevStepMeta = null;
+  let absPrevStep = '';
+  if (prevStepPath) {
+    absPrevStep = path.resolve(prevStepPath);
+    if (!fs.existsSync(absPrevStep)) throw new Error(`Previous step file not found: ${absPrevStep}`);
+    const prevHash = sha256File(absPrevStep);
+    prevStepMeta = { file: path.basename(absPrevStep), sha256: prevHash.sha256, bytes: prevHash.bytes };
+  }
+
+  const requestFingerprint = computeDecisionRequestFingerprint({
+    model,
+    preset: resolvedPreset,
+    subjectHash: subjectHash.sha256,
+    evidenceHashes,
+    prevStepMeta,
+    stepGoal,
+    resolvedTargetRes,
+    resolvedEvRes,
+    pdfProcessing,
+    questions: presetSpec.questions,
+    minScore: effectiveMinScore,
+    minConfidence: effectiveMinConfidence
+  });
+
+  if (useCache && !force) {
+    const store = loadDecisionCache(cachePath);
+    const cachedEntry = store[requestFingerprint];
+    if (cachedEntry?.result && (Date.now() - Number(cachedEntry.storedAtMs || 0)) <= Math.max(0, Number(cacheTtlMs))) {
+      const cachedResult = {
+        ...cachedEntry.result,
+        subject: {
+          ...cachedEntry.result.subject,
+          path: absPath,
+          file: path.basename(absPath)
+        },
+        cached: true,
+        cachedAt: cachedEntry.storedAt,
+        latencyMs: 0,
+        requestFingerprint
+      };
+      if (receiptPath) {
+        const absReceipt = path.resolve(receiptPath);
+        fs.mkdirSync(path.dirname(absReceipt), { recursive: true });
+        fs.writeFileSync(absReceipt, JSON.stringify(cachedResult, null, 2) + '\n', 'utf8');
+        cachedResult.receiptPath = absReceipt;
+      }
+      return cachedResult;
+    }
+  }
+
+  const blocks = [];
+  if (stepGoal && String(stepGoal).trim()) {
+    blocks.push({ type: 'text', text: `=== STEP GOAL / DESIGN BRIEF ===\n${String(stepGoal).trim()}\n` });
+  }
+
+  for (const absEv of absEvidencePaths) {
     const evExt = path.extname(absEv).toLowerCase();
     const evHeader = isSculptPreset
       ? `\n=== TARGET DESIGN REFERENCE (GROUND TRUTH): ${path.basename(absEv)} ===\n`
@@ -1200,18 +1347,13 @@ export async function auditFile(filePath, {
     }
   }
 
-  let prevStepMeta = null;
-  if (prevStepPath) {
-    const absPrev = path.resolve(prevStepPath);
-    if (!fs.existsSync(absPrev)) throw new Error(`Previous step file not found: ${absPrev}`);
-    const prevHash = sha256File(absPrev);
-    prevStepMeta = { file: path.basename(absPrev), sha256: prevHash.sha256, bytes: prevHash.bytes };
-    const prevExt = path.extname(absPrev).toLowerCase();
-    blocks.push({ type: 'text', text: `\n=== PREVIOUS STEP (BEFORE THIS EDIT): ${path.basename(absPrev)} ===\n` });
+  if (absPrevStep) {
+    const prevExt = path.extname(absPrevStep).toLowerCase();
+    blocks.push({ type: 'text', text: `\n=== PREVIOUS STEP (BEFORE THIS EDIT): ${path.basename(absPrevStep)} ===\n` });
     if (MIME_BY_EXT[prevExt]) {
-      blocks.push(await makeFileBlock(absPrev, { resolution: resolvedEvRes, processing: pdfProcessing, apiKey }));
+      blocks.push(await makeFileBlock(absPrevStep, { resolution: resolvedEvRes, processing: pdfProcessing, apiKey }));
     } else {
-      blocks.push({ type: 'text', text: fs.readFileSync(absPrev, 'utf8') + '\n' });
+      blocks.push({ type: 'text', text: fs.readFileSync(absPrevStep, 'utf8') + '\n' });
     }
   }
 
@@ -1223,7 +1365,7 @@ export async function auditFile(filePath, {
     blocks.push({ type: 'text', text: `\n=== TARGET OUTPUT TO VALIDATE: ${path.basename(absPath)} (preset: ${resolvedPreset}) ===\n${content}\n` });
   }
 
-  const decision = await createDecision({
+  const decision = await decisionRunner({
     input: blocks,
     questions: presetSpec.questions,
     model,
@@ -1240,6 +1382,8 @@ export async function auditFile(filePath, {
     preset: resolvedPreset,
     auditedAt: new Date().toISOString(),
     latencyMs: decision.latencyMs,
+    cached: false,
+    requestFingerprint,
     subject: {
       path: absPath,
       file: path.basename(absPath),
@@ -1263,6 +1407,16 @@ export async function auditFile(filePath, {
     usage: decision.usage
   };
 
+  if (useCache) {
+    const store = loadDecisionCache(cachePath);
+    store[requestFingerprint] = {
+      storedAt: result.auditedAt,
+      storedAtMs: Date.now(),
+      result
+    };
+    saveDecisionCache(store, cachePath);
+  }
+
   if (logLedger) {
     appendLedgerEntry({
       auditedAt: result.auditedAt,
@@ -1270,7 +1424,10 @@ export async function auditFile(filePath, {
       preset: result.preset,
       file: result.subject.file,
       sha256: result.subject.sha256,
+      requestFingerprint,
       evidenceCount: evidenceHashes.length,
+      evidenceHashes: evidenceHashes.map((e) => ({ file: e.file, sha256: e.sha256 })),
+      ...(prevStepMeta ? { prevStepSha256: prevStepMeta.sha256 } : {}),
       score: result.score,
       grade: result.grade,
       status: result.status,
@@ -1279,7 +1436,7 @@ export async function auditFile(filePath, {
       latencyMs: result.latencyMs,
       inputTokens: result.usage?.total_input_tokens ?? null,
       outputTokens: result.usage?.total_output_tokens ?? 0
-    });
+    }, ledgerPath);
   }
 
   if (receiptPath) {
@@ -1300,6 +1457,11 @@ export async function rankCandidates(candidatePaths, {
   minConfidence = 0.70,
   resolution = 'medium',
   evidenceResolution = '',
+  useCache = true,
+  force = false,
+  cachePath = DEFAULT_DECISION_CACHE_PATH,
+  cacheTtlMs = DEFAULT_DECISION_CACHE_TTL_MS,
+  decisionRunner = createDecision,
   model = GEMINI_DECISION_MODEL,
   apiKey = ''
 } = {}) {
@@ -1317,6 +1479,11 @@ export async function rankCandidates(candidatePaths, {
       resolution,
       evidenceResolution,
       logLedger: false,
+      useCache,
+      force,
+      cachePath,
+      cacheTtlMs,
+      decisionRunner,
       model,
       apiKey
     }))
@@ -1470,6 +1637,8 @@ async function runCli() {
     const evidenceResolution = getArgValues(args, '--evidence-resolution')[0] || '';
     const pages = getArgValues(args, '--pages')[0] || '';
     const layers = getArgValues(args, '--layers')[0] || '';
+    const force = args.includes('--force');
+    const useCache = !args.includes('--no-cache');
     out.audit = await auditFile(auditTarget, {
       preset,
       evidencePaths,
@@ -1481,7 +1650,9 @@ async function runCli() {
       resolution,
       evidenceResolution,
       pages,
-      layers
+      layers,
+      force,
+      useCache
     });
   }
 
@@ -1493,13 +1664,17 @@ async function runCli() {
     const stepGoal = getArgValues(args, '--goal')[0] || '';
     const resolution = getArgValues(args, '--resolution')[0] || 'medium';
     const evidenceResolution = getArgValues(args, '--evidence-resolution')[0] || '';
+    const force = args.includes('--force');
+    const useCache = !args.includes('--no-cache');
     out.ranking = await rankCandidates(rankTargets, {
       preset,
       evidencePaths,
       prevStepPath,
       stepGoal,
       resolution,
-      evidenceResolution
+      evidenceResolution,
+      force,
+      useCache
     });
   }
 

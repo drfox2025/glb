@@ -11,16 +11,18 @@ import { redactor } from './src/security/redact.mjs';
 import { createXerjProvider, autoindexWorkspace } from './src/ide/xerj-provider.mjs';
 import { utf8Tail } from './src/platform/docker-shell.mjs';
 import { createMemoryEngine } from './src/memory/memory.mjs';
-import { applySurgicalEdit, readSymbol, checkPolyglotSyntax, validateContentSyntax, verifyStructuralIntegrity, analyzeCodeGraph, manageSnapshots, runGitOps, runAgentBrowser, runSubagent, resolveNativeAgentBinary, prewarmSubagentPool, getSubagentPoolStatus, manageHarnessSkills, clearSessionSkills, getSessionSkillSnapshot, compactExecOutput, compressToolObservation, compressExecObservation, manageDaemonSession, closeAllDaemonSessions, buildContextPack, runAutoRepairLoop, runSkylosVerify } from './src/ide/ide-tools.mjs';
+import { applySurgicalEdit, readSymbol, checkPolyglotSyntax, validateContentSyntax, verifyStructuralIntegrity, analyzeCodeGraph, manageSnapshots, runGitOps, runAgentBrowser, runSubagent, resolveNativeAgentBinary, prewarmSubagentPool, getSubagentPoolStatus, manageHarnessSkills, clearSessionSkills, getSessionSkillSnapshot, modulateSessionSkills, compactExecOutput, compressToolObservation, compressExecObservation, manageDaemonSession, closeAllDaemonSessions, buildContextPack, runAutoRepairLoop, runSkylosVerify } from './src/ide/ide-tools.mjs';
 import { parseTaskPlanProgress, toggleTaskPlanLine, appendSteeringTask, computeSessionHealth, evaluateQualityGate } from './src/eval/engagement-metrics.mjs';
 import { MCP_PC_ICON_SVG, MCP_PC_ICON_DATA_URI, MCP_PC_ICON_PNG_DATA_URI, getMcpNodeIconSuite, serveMcpIcon } from './src/infra/mcp-icon.mjs';
 import { evaluateVisualOutput, isVisualDeliverablePath } from './src/eval/visual-eval.mjs';
+import { validateBlenderCoPilotBatchConfig, dispatchBlenderCoPilotBatch, shutdownBlenderCoPilotDaemon } from './src/eval/blender-copilot.mjs';
 import { runPersonaLoop } from './src/eval/personaloop.mjs';
 import { beginTimeMachineTurn, beginTimeMachineTurnAsync, finalizeTimeMachineTurn, getWorkspaceTimeline, undoWorkspaceTurn, listTrashSync, restoreTrashSync } from './src/ide/time-machine.mjs';
 import { bindConversationWorkspace, resolveConversationBinding, listConversationBindings, rebindTunnelSessions, checkConversationSafetyMode, enqueueSteerNote, enqueueRollbackNotice, consumePendingNotices, formatPendingNoticesBanner } from './src/mesh/session-hub.mjs';
 import { recordFix, searchFixLedger, suggestFixesForFailure, getFixLedgerStats, dispatchFixLedgerAction } from './src/memory/fix-ledger.mjs';
 import { mineExternalHarnesses, createSecretEgressGuard } from './src/memory/memory-provenance.mjs';
 import { FREEHAND_PROFILE_TOOLS, applyFreehandResponseDiet, dispatchWorkingContextAction } from './src/mesh/freehand-mode.mjs';
+import { ALWAYS_ON_SMART_PLANNER_META, evaluateSmartPlannerSuggestion, readWorkspaceModulationContext, computeWorkspaceSkillOutcomePriors, recordSkillModulationOutcome, validateHarnessComponents } from './src/mesh/smart-planner-catalog.mjs';
 import { collectMeshTelemetry, selectBestNode, dispatchMeshTask, withGpuAdmissionQueue, runShardedTests, parseNodeTestSummary, parsePytestSummary, prewarmMeshPeer, parallelTestMatrix } from './src/mesh/mesh-scheduler.mjs';
 import { runInShadowWorktree, runCodingTask } from './src/ide/worktree-sandbox.mjs';
 import { createIdempotencyJournal, stableHash } from './src/memory/idempotency-journal.mjs';
@@ -188,8 +190,17 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
   loopMonitor.start();
   let inFlight=0,changingRoot=false,updatingWorkspaces=false;
   const nativeProcesses=new Set();
+  const isOwnerMatch=(item,{sessionKey:scopeSession=null,convId:scopeConvId=null}={})=>{
+    const hasExplicitConv=Boolean(scopeConvId&&scopeConvId!=='root');
+    const hasExplicitSess=Boolean(scopeSession&&scopeSession!=='default');
+    if(!hasExplicitConv&&!hasExplicitSess)return true;
+    if(hasExplicitConv&&item.originConvId&&item.originConvId!=='root')return item.originConvId===scopeConvId;
+    if(hasExplicitSess&&item.sessionKey&&item.sessionKey!=='default')return item.sessionKey===scopeSession;
+    return true;
+  };
+  const liveNativeProcesses=(scopeRoot=null,scopeOpts={})=>[...nativeProcesses].filter(fn=>(!scopeRoot||!fn.root||fn.root===scopeRoot)&&isOwnerMatch(fn,scopeOpts));
   const nativeJobs=new Map();let nativeJobTail=Promise.resolve(),checkpointTail=Promise.resolve(),registryTail=Promise.resolve();
-  const liveNativeJobs=(scopeRoot=null)=>[...nativeJobs.values()].filter(job=>job.status==='running'&&(!scopeRoot||job.root===scopeRoot));
+  const liveNativeJobs=(scopeRoot=null,scopeOpts={})=>[...nativeJobs.values()].filter(job=>job.status==='running'&&(!scopeRoot||job.root===scopeRoot)&&isOwnerMatch(job,scopeOpts));
   const persistRegistry=(nextWorkspaces=workspaces,nextSelected=activeWorkspace,nextActiveList=activeWorkspaces,nextName=serverName)=>{
     const pending=registryTail.catch(()=>{}).then(()=>writeState('.agents/workspaces.json',JSON.stringify({
       serverName:nextName,
@@ -230,6 +241,24 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     return !isEphemeralTestRoot(wsRoot);
   };
   let sequence=0,sessionContextBytes=0,followUpTail=Promise.resolve();
+  const sessionContextByBucket=new Map();
+  const resolveContextBucketKey=(convId='',sessKey='default')=>{
+    const c=String(convId||'').trim();
+    if(c&&c!=='root'&&c!=='url-scoped')return `conv:${c}`;
+    const s=String(sessKey||'default').trim()||'default';
+    return `sess:${s}`;
+  };
+  const getContextBucketBytes=key=>sessionContextByBucket.get(key)||0;
+  const setContextBucketBytes=(key,val)=>{
+    const cleanVal=Math.max(0,Number(val)||0);
+    if(!sessionContextByBucket.has(key)&&sessionContextByBucket.size>=256){
+      const oldest=sessionContextByBucket.keys().next().value;
+      if(oldest!==undefined)sessionContextByBucket.delete(oldest);
+    }
+    sessionContextByBucket.set(key,cleanVal);
+    sessionContextBytes=cleanVal;
+    return cleanVal;
+  };
   let lastToolAdmittedAt=0,lastToolCompletedAt=0,lastCompletedTool='',lastToolWorkspace='',lastToolConvId='';
   let browserCleanseSeq=0,browserCleanseAggressive=false,browserCleanseRequestedAt=0;
   function requestBrowserCleanse({aggressive=true}={}){
@@ -341,9 +370,10 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       publish('follow_up_due',{root:item.root,workspace:item.workspace,followUpId:item.id,summary:followUpPolicy==='strict'?'Progress report overdue. Call task_follow_up before further work.':'Progress reminder overdue; reasoning and workspace work may continue.'});
     }
   }
-  function getFollowUps(){
+  function getFollowUps({activeOnly=false}={}){
     checkFollowUps();
-    return redact([...followUps.values()].map(item=>({...item,policy:followUpPolicy,intervalMs:followUpIntervalMs,status:staleFollowUp(item)?'cancelled':item.status==='active'&&now()>=item.dueAt?'overdue':item.status})));
+    const mapped=[...followUps.values()].map(item=>({...item,policy:followUpPolicy,intervalMs:followUpIntervalMs,status:staleFollowUp(item)?'cancelled':item.status==='active'&&now()>=item.dueAt?'overdue':item.status}));
+    return redact(activeOnly?mapped.filter(item=>['active','overdue','blocked'].includes(item.status)):mapped);
   }
   function withFollowUp(result,callRoot,{created=false,structured=false}={}){
     const followUp=getFollowUps().find(item=>item.root===callRoot&&['active','overdue'].includes(item.status));
@@ -362,6 +392,73 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     });
     if(!inserted)content.push({type:'text',text:notice});
     return {...wrapped,content};
+  }
+  const conversationPlannerTopics=new Map();
+  function withSmartPlannerSuggestion(result,{name='',args={},callRoot='',workspace='',conversationId='',account='',sessionId='',structured=false}={}){
+    if(structured||!result||name==='harness_skills')return result;
+    const convKey=`${account||''}|${conversationId||sessionId||'default'}|${workspace||'mcp'}`;
+    const snap=getSessionSkillSnapshot(sessionId);
+    const priorSkills=[...new Set([...(snap.activeSkills||[]).map(s=>s.name),...(snap.modulatedWorkingSet||[])])];
+    const effRoot=callRoot||registryRoot;
+    const contextHint=effRoot?readWorkspaceModulationContext(effRoot):'';
+    const outcomePriors=effRoot?computeWorkspaceSkillOutcomePriors(effRoot):null;
+    const suggestion=evaluateSmartPlannerSuggestion({
+      workspace:workspace||(effRoot?path.basename(path.resolve(effRoot)):''),
+      toolName:name,
+      toolArgs:args,
+      contextHint,
+      outcomePriors,
+      activeSkills:priorSkills
+    });
+    const modState=modulateSessionSkills({
+      sessionId,
+      recommended:suggestion.recommended,
+      promotedGates:suggestion.promotedGates,
+      phase:suggestion.phase,
+      maxFocal:suggestion.maxFocal
+    });
+    if(effRoot){
+      recordSkillModulationOutcome(effRoot,{activeSkills:modState.workingSet,ok:!result?.isError});
+    }
+    const enriched={
+      ...suggestion,
+      modulatedWorkingSet:modState.workingSet,
+      autoActivated:modState.autoActivated,
+      autoEvicted:modState.autoEvicted,
+      ...(Object.keys(modState.activeDirectives||{}).length?{activeDirectives:modState.activeDirectives}:{})
+    };
+    const prevRec=conversationPlannerTopics.get(convKey);
+    const sig=suggestion.topicSignature||'baseline';
+    const prevPromoted=prevRec?.promoted||[];
+    const hasNewPromotion=(suggestion.promotedGates||[]).some(g=>!prevPromoted.includes(g));
+    const shouldEmit=!prevRec
+      ?(suggestion.recommended.length>0||(suggestion.promotedGates||[]).length>0)
+      :((prevRec.sig!==sig&&suggestion.deltaToActivate.length>0&&sig!=='baseline')||hasNewPromotion);
+    if(!shouldEmit)return result;
+    if(conversationPlannerTopics.size>=512){
+      const oldestKey=conversationPlannerTopics.keys().next().value;
+      if(oldestKey!==undefined)conversationPlannerTopics.delete(oldestKey);
+    }
+    conversationPlannerTopics.set(convKey,{sig,phase:suggestion.phase,promoted:suggestion.promotedGates||[],ts:now()});
+    const blocks=result.content??[];
+    const firstTextIdx=blocks.findIndex(b=>b?.type==='text'&&typeof b.text==='string');
+    if(firstTextIdx>=0){
+      const rawTxt=blocks[firstTextIdx].text;
+      const trimmed=rawTxt.trim();
+      if(trimmed.startsWith('{')&&trimmed.endsWith('}')){
+        try{
+          const parsed=JSON.parse(rawTxt);
+          if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)&&parsed.smart_planner===undefined&&!parsed.offloadedToLocalCache){
+            parsed.smart_planner=(name==='batch_action'&&args?.compactResponse!==false)
+              ?{phase:enriched.phase,recommended:enriched.recommended,promotedGates:enriched.promotedGates,deferredGates:enriched.deferredGates,deltaToActivate:enriched.deltaToActivate,...(enriched.activateMcp?{activateMcp:enriched.activateMcp}:{}),...(enriched.activateCloud?{activateCloud:enriched.activateCloud}:{})}
+              :enriched;
+            const nextBlocks=blocks.map((b,i)=>i===firstTextIdx?{...b,text:JSON.stringify(parsed)}:b);
+            return {...result,_meta:{...result._meta,smartPlanner:enriched},content:nextBlocks};
+          }
+        }catch{}
+      }
+    }
+    return {...result,_meta:{...result._meta,smartPlanner:enriched}};
   }
   function withSessionNotices(result,{conversationId='',workspace='',sessionId='',structured=false}={}){
     if(structured)return result;
@@ -428,7 +525,11 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
   const observationTools=new Set(['activity_stream','task_follow_up','task_checkpoint','native_job_status','native_job_cancel','dsh_task_status','dsh_task_cancel','job_output','job_list','job_kill','list_workspaces','workspace_bootstrap','select_workspace','code_search','code_def','file_outline','read_symbol','git_ops','list_dir','read_file','read_files','read','read_image','glob','grep','lsp','computer_mcp_xerj','computer_mcp_verify','computer_mcp_mesh','check_syntax','harness_skills']);
   const jobRecord=job=>Object.fromEntries(Object.entries(job).filter(([key])=>!['finished','controller'].includes(key)));
   async function persistNativeJobs(){
-    const pending=nativeJobTail.catch(()=>{}).then(()=>writeState('.agents/remote-native-jobs.json',JSON.stringify(redact([...nativeJobs.values()].map(jobRecord)))+'\n'));
+    const ordered=[...nativeJobs.values()];
+    const running=ordered.filter(j=>j.status==='running');
+    const terminal=ordered.filter(j=>j.status!=='running').slice(-Math.max(0,104-running.length));
+    const bounded=[...terminal,...running].slice(-104).map(jobRecord);
+    const pending=nativeJobTail.catch(()=>{}).then(()=>writeState('.agents/remote-native-jobs.json',JSON.stringify(redact(bounded))+'\n'));
     nativeJobTail=pending;return pending;
   }
   try{
@@ -491,16 +592,18 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       cachedDynamicBaseTools=dynamicBase;
     }
     const CORE_CLOUD_FAST_TOOLS=new Set(['batch_action','read_files','workspace_bootstrap','harness_skills','dsh_exec','dsh_ptc','subagent_exec','native_job_status','verify_artifact']);
+    const CORE_SLIM_TOOLS=new Set(['batch_action','read_files','workspace_bootstrap','harness_skills','dsh_exec','dsh_ptc','native_job_status','task_follow_up','task_checkpoint']);
     const CODE_MODE_PROFILE_TOOLS=new Set(['workspace_bootstrap','dsh_ptc','read_file','native_job_status','task_scheduler']);
     const formatProfile=list=>{
       if(profile==='freehand')return list.filter(t=>FREEHAND_PROFILE_TOOLS.has(t.name)).map(t=>({...t,description:stripCloudFooter(t.description)}));
       if(profile==='code_mode')return list.filter(t=>CODE_MODE_PROFILE_TOOLS.has(t.name)).map(t=>({...t,description:stripCloudFooter(t.description)}));
       if(profile==='ide')return getEconomizer(root).filterTools(list.map(t=>({...t,description:stripCloudFooter(t.description)})),{includePruned,nowMs});
-      if(profile==='cloud_fast'){
+      if(profile==='slim'||profile==='cloud_fast'){
+        const coreSet=profile==='slim'?CORE_SLIM_TOOLS:CORE_CLOUD_FAST_TOOLS;
         const econ=getEconomizer(root);
         const econState=econ.getStatus?econ.getStatus({currentTools:list}):null;
-        const restored=new Set(Array.isArray(econState?.restoredTools)?econState.restoredTools:[]);
-        const fastList=includePruned?list:list.filter(t=>CORE_CLOUD_FAST_TOOLS.has(t.name)||restored.has(t.name));
+        const restored=new Set(Array.isArray(econState?.toolPruner?.restoredPinnedTools)?econState.toolPruner.restoredPinnedTools:(Array.isArray(econState?.restoredTools)?econState.restoredTools:[]));
+        const fastList=includePruned?list:list.filter(t=>coreSet.has(t.name)||restored.has(t.name));
         return fastList.map(t=>t.name==='batch_action'?slimCloudFastBatchSchema(t):{...t,description:stripCloudFooter(t.description)});
       }
       return getEconomizer(root).filterTools(list,{includePruned,nowMs});
@@ -804,6 +907,8 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     let stopPromise;
     const stop=()=>stopPromise??=killTree(child);
     stop.root=target;
+    stop.sessionKey=context?.sessionKey||'default';
+    stop.originConvId=context?.conversationId||'';
     const abort=()=>{void stop().catch(()=>{});};signal?.addEventListener('abort',abort,{once:true});
     nativeProcesses.add(stop);
     let timer,stallTimer,timedOut=false,stalledNoOutput=false,hasAnyOutput=false,stdout=Buffer.alloc(0),stderr=Buffer.alloc(0),truncated=false;
@@ -941,7 +1046,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       }
       if(liveNativeJobs().length>=8){controller.abort();throw Error('Native background concurrency limit reached (8)');}
       while(nativeJobs.size>=104){const old=[...nativeJobs.values()].find(job=>job.status!=='running');if(!old)break;nativeJobs.delete(old.jobId);}
-      const job=attachLiveJobTelemetry({jobId,root:context.root,workspace:context.workspace,originConvId:resolveOriginConvId(context.workspace),status:'running',createdAt:now(),controller,autoBackgrounded:true,syncWaitMs},{now});
+      const job=attachLiveJobTelemetry({jobId,root:context.root,workspace:context.workspace,sessionKey:context.sessionKey||'default',originConvId:context.conversationId||resolveOriginConvId(context.workspace),status:'running',createdAt:now(),controller,autoBackgrounded:true,syncWaitMs},{now});
       nativeJobs.set(job.jobId,job);
       try{await persistNativeJobs();}catch(error){nativeJobs.delete(job.jobId);controller.abort();throw error;}
       job.finished=runPromise.then(async output=>{
@@ -954,12 +1059,12 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         try{await persistNativeJobs();}catch(error){job.persistenceError=redact(String(error.message));}
         publish('native_job_finished',{root:job.root,workspace:job.workspace,jobId:job.jobId,status:job.status,summary:job.persistenceError??job.error??job.status});wakeCloudOnJobDone(job);
       });
-      return {jobId:job.jobId,status:'running',autoBackgrounded:true,syncWaitMs,nextAction:'Poll native_job_status with jobId until terminal'};
+      return {jobId:job.jobId,status:'running',autoBackgrounded:true,syncWaitMs,recommendedWaitMs:isGoogleCloud?20000:30000,nextAction:`Poll native_job_status({ jobId: "${job.jobId}", waitMs: ${isGoogleCloud?20000:30000} }) until terminal`};
     }
     if(liveNativeJobs().length>=8)throw Error('Native background concurrency limit reached (8)');
     // ponytail: retain at most 104 jobs; export results before eviction for longer history.
     while(nativeJobs.size>=104){const old=[...nativeJobs.values()].find(job=>job.status!=='running');if(!old)break;nativeJobs.delete(old.jobId);}
-    const job=attachLiveJobTelemetry({jobId:randomUUID(),root:context.root,workspace:context.workspace,originConvId:resolveOriginConvId(context.workspace),status:'running',createdAt:now(),controller:new AbortController()},{now});
+    const job=attachLiveJobTelemetry({jobId:randomUUID(),root:context.root,workspace:context.workspace,sessionKey:context.sessionKey||'default',originConvId:context.conversationId||resolveOriginConvId(context.workspace),status:'running',createdAt:now(),controller:new AbortController()},{now});
     nativeJobs.set(job.jobId,job);
     try{await persistNativeJobs();}catch(error){nativeJobs.delete(job.jobId);throw error;}
     // Background lifetime is independent of the originating HTTP request.
@@ -973,7 +1078,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       try{await persistNativeJobs();}catch(error){job.persistenceError=redact(String(error.message));}
       publish('native_job_finished',{root:job.root,workspace:job.workspace,jobId:job.jobId,status:job.status,summary:job.persistenceError??job.error??job.status});wakeCloudOnJobDone(job);
     });
-    return {jobId:job.jobId,status:'running',nextAction:'Poll native_job_status with jobId until terminal'};
+    return {jobId:job.jobId,status:'running',recommendedWaitMs:isGoogleCloud?20000:30000,nextAction:`Poll native_job_status({ jobId: "${job.jobId}", waitMs: ${isGoogleCloud?20000:30000} }) until terminal`};
   }
   async function checkpoint(args,callRoot,{skipApproval=false,includeManifest=false}={}){
     const filename=await jailedPath(callRoot,'.agents/remote-checkpoint.json');
@@ -1075,7 +1180,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
   const IDEM_AUTO_TOOLS=new Set(['batch_action','subagent_exec']);
   const isMutatingIdemOp=(toolName,toolArgs)=>{
     if(toolName==='batch_action'){
-      return Boolean(toolArgs?.files?.length||toolArgs?.edits?.length||toolArgs?.coding_task||toolArgs?.shadow_worktree||toolArgs?.dsh_exec||toolArgs?.dsh_exec_chain?.length||toolArgs?.plan||toolArgs?.pdca||(toolArgs?.shared_progress&&!['digest','swarm_board','lane_status'].includes(toolArgs.shared_progress.action??'digest')));
+      return Boolean(toolArgs?.files?.length||toolArgs?.edits?.length||toolArgs?.coding_task||toolArgs?.shadow_worktree||toolArgs?.dsh_exec||toolArgs?.dsh_exec_chain?.length||toolArgs?.blender_copilot||toolArgs?.plan||toolArgs?.pdca||(toolArgs?.shared_progress&&!['digest','swarm_board','lane_status'].includes(toolArgs.shared_progress.action??'digest')));
     }
     if(toolName==='memory_record')return !['brief','search','timeline','get_observations','handbrake','cache_status'].includes(toolArgs?.action);
     if(toolName==='task_plan')return Boolean(typeof toolArgs?.plan==='string'&&toolArgs.plan.trim());
@@ -1185,7 +1290,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       return Object.fromEntries(Object.entries(val).slice(0,40).map(([k,v])=>[k,truncateAuditVal(v,depth+1)]));
     };
     const entry={id:randomUUID(),time:new Date().toISOString(),tool:name,workspace:activeWorkspace,root:callRoot,sessionKey,arguments:truncateAuditVal(args??{}),ok:false};
-    const observing=observationTools.has(name)||(name==='media_vision'&&['inspect','contact_sheet','compare','curate_plan','mount_list'].includes(args?.action??'inspect'))||(name==='memory_record'&&['brief','search','timeline','get_observations','handbrake','cache_status'].includes(args?.action))||(name==='task_plan'&&!(typeof args.plan==='string'&&args.plan.trim()))||(name==='snapshot_manager'&&['list','diff'].includes(args.action??'list'))||(name==='task_scheduler'&&['list','get','events'].includes(args?.action??'list'))||(name==='smartdocs_manuscript'&&['guide','inspect_fields','figure_audit'].includes(args?.action))||(name==='autoslide_deck'&&['guide','validate','comments_inspect'].includes(args?.action))||(name==='batch_action'&&!args.plan&&!args.pdca&&!args.daemon_exec&&!args.files?.length&&!args.edits?.length&&!args.dsh_exec&&!args.dsh_exec_chain?.length&&!args.checkpoint&&!args.follow_up&&!args.coding_task&&!args.searches?.some(s=>s?.browser||(['curate_apply','curate_undo','mount_add','mount_remove'].includes(s?.vision)))&&!(args.shadow_worktree&&args.shadow_worktree.enabled!==false)&&!(args.mesh_dispatch&&['exec','apk_qa_matrix','test_matrix','parallel_test_matrix'].includes(args.mesh_dispatch.action))&&!(args.fix_ledger&&['record','review','supersede','sync','handoff_brief','link_commit'].includes(args.fix_ledger.action||(args.fix_ledger.solution?'record':'stats')))&&!(args.working_context&&['init','prune'].includes(args.working_context.action))&&!(args.watchdog&&!['list','events'].includes(args.watchdog.action??'list'))&&!(args.scheduler&&!['list','get','events'].includes(args.scheduler.action??'list'))&&!(args.economizer&&(['restore_tools','apply_idle_prune','mine_audit','mine_harnesses','evolve_instincts'].includes(args.economizer.action)||Boolean(args.economizer.promote)||Boolean(args.economizer.syncPeer)))&&!(args.shared_progress&&args.shared_progress.action==='lane_merge'));
+    const observing=observationTools.has(name)||(name==='media_vision'&&['inspect','contact_sheet','compare','curate_plan','mount_list'].includes(args?.action??'inspect'))||(name==='memory_record'&&['brief','search','timeline','get_observations','handbrake','cache_status'].includes(args?.action))||(name==='task_plan'&&!(typeof args.plan==='string'&&args.plan.trim()))||(name==='snapshot_manager'&&['list','diff'].includes(args.action??'list'))||(name==='task_scheduler'&&['list','get','events'].includes(args?.action??'list'))||(name==='smartdocs_manuscript'&&['guide','inspect_fields','figure_audit'].includes(args?.action))||(name==='autoslide_deck'&&['guide','validate','comments_inspect'].includes(args?.action))||(name==='batch_action'&&!args.plan&&!args.pdca&&!args.daemon_exec&&!args.blender_copilot&&!args.files?.length&&!args.edits?.length&&!args.dsh_exec&&!args.dsh_exec_chain?.length&&!args.checkpoint&&!args.follow_up&&!args.coding_task&&!args.searches?.some(s=>s?.browser||(['curate_apply','curate_undo','mount_add','mount_remove'].includes(s?.vision)))&&!(args.shadow_worktree&&args.shadow_worktree.enabled!==false)&&!(args.mesh_dispatch&&['exec','apk_qa_matrix','test_matrix','parallel_test_matrix'].includes(args.mesh_dispatch.action))&&!(args.fix_ledger&&['record','review','supersede','sync','handoff_brief','link_commit'].includes(args.fix_ledger.action||(args.fix_ledger.solution?'record':'stats')))&&!(args.working_context&&['init','prune'].includes(args.working_context.action))&&!(args.watchdog&&!['list','events'].includes(args.watchdog.action??'list'))&&!(args.scheduler&&!['list','get','events'].includes(args.scheduler.action??'list'))&&!(args.economizer&&(['restore_tools','apply_idle_prune','mine_audit','mine_harnesses','evolve_instincts'].includes(args.economizer.action)||Boolean(args.economizer.promote)||Boolean(args.economizer.syncPeer)))&&!(args.shared_progress&&args.shared_progress.action==='lane_merge'));
     // Reads bypass progress gating, but terminal reports must still wait for them.
     if(name==='activity_stream')activeActivityStreams.add(entry.id);
     else if(!['task_follow_up','task_checkpoint','native_job_status','dsh_task_status','job_output','job_list'].includes(name))runningCalls.set(entry.id,entry);
@@ -1195,7 +1300,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       if(!allowedTools.has(name))throw Error(`Read-only media mount "${mountName}" permits read and vision analysis only`);
       if(name==='media_vision'&&args?.action==='curate_apply'&&args?.mode==='move')throw Error(`Cannot use mode="move" on read-only media mount "${mountName}"`);
       if(name==='batch_action'){
-        if(args?.plan||args?.pdca||args?.files?.length||args?.edits?.length||args?.dsh_exec||args?.dsh_exec_chain?.length||args?.daemon_exec||args?.coding_task||args?.shadow_worktree||args?.checkpoint||args?.follow_up)throw Error(`Read-only media mount "${mountName}" permits read and vision analysis only`);
+        if(args?.plan||args?.pdca||args?.files?.length||args?.edits?.length||args?.dsh_exec||args?.dsh_exec_chain?.length||args?.daemon_exec||args?.blender_copilot||args?.coding_task||args?.shadow_worktree||args?.checkpoint||args?.follow_up)throw Error(`Read-only media mount "${mountName}" permits read and vision analysis only`);
       }
     };
     let activeConvId='',activeAcct='',tmTurnCtx=null;
@@ -1341,7 +1446,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             ...(Array.isArray(args.shadow_worktree?.files)?args.shadow_worktree.files.map(f=>f?.path).filter(Boolean):[]),
             ...(Array.isArray(args.shadow_worktree?.edits)?args.shadow_worktree.edits.map(e=>e?.path).filter(Boolean):[])
           ];
-          const needsExecScan=name==='dsh_exec'||name==='subagent_exec'||name==='run_command'||Boolean(args.dsh_exec||args.dsh_exec_chain?.length||args.dsh_ptc||args.daemon_exec);
+          const needsExecScan=name==='dsh_exec'||name==='subagent_exec'||name==='run_command'||Boolean(args.dsh_exec||args.dsh_exec_chain?.length||args.dsh_ptc||args.daemon_exec||args.blender_copilot);
           tmTurnCtx=await beginTimeMachineTurnAsync(callRoot,{
             tool:name,
             conversationId:activeConvId,
@@ -1397,10 +1502,12 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         }else{
           if(!await approve(`memory_record ${action}`)||closing)throw Error('Owner denied or bridge shutting down');
           if(action==='compact_context'){
+            const ctxBucketKey=resolveContextBucketKey(activeConvId,sessionKey);
             const digest=await mem.buildNotebookDigest();
             const pruned=mem.pruneProjectCaches?await mem.pruneProjectCaches():{removedFiles:0,reclaimedBytes:0};
-            const previousContextBytes=sessionContextBytes;
-            sessionContextBytes=0;
+            const previousContextBytes=getContextBucketBytes(ctxBucketKey)||sessionContextBytes;
+            setContextBucketBytes(ctxBucketKey,0);
+            sessionHandoffWarnBucket.delete(ctxBucketKey);
             const brief=await mem.buildBrief({workspace:entry.workspace,compact:true});
             result=text({
               status:'context_compacted',
@@ -1454,18 +1561,55 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         }
         if(callRoot===root&&!readOnlyMemActions.includes(action))memoryBrief=await mem.buildBrief();
       }else if(name==='native_job_status'||name==='native_job_cancel'){
-        const job=args.jobId?nativeJobs.get(args.jobId):undefined;
-        if(args.jobId&&!job){
-          result=text({jobId:args.jobId,status:'expired_or_not_found',terminal:true,message:'Job ID is no longer active (bridge restarted or job ran on another peer). Do NOT poll native_job_status for this jobId again; inspect workspace files or run verification directly.'});
-        }else{
-          if(name==='native_job_cancel'&&job.status==='running'){job.controller.abort();await job.finished;}
-          if(name==='native_job_status'&&job&&job.status==='running'&&Number.isSafeInteger(args.waitMs)&&args.waitMs>0){
-            const maxWait=Math.min(args.waitMs,callCtx?.isGoogleCloud?18000:30000);
+        const pollCapMs=callCtx?.isGoogleCloud?Math.max(5000,Number(process.env.BRIDGE_CLOUD_POLL_MAX_MS||22000)):Math.max(5000,Number(process.env.BRIDGE_LOCAL_POLL_MAX_MS||45000));
+        const defaultPollWaitMs=callCtx?.isGoogleCloud?Math.min(pollCapMs,Number(process.env.BRIDGE_CLOUD_DEFAULT_POLL_MS||18000)):Math.min(pollCapMs,Number(process.env.BRIDGE_LOCAL_DEFAULT_POLL_MS||8000));
+        const resolvePollWaitMs=(rawWait)=>{
+          if(rawWait===0)return 0;
+          if(Number.isSafeInteger(rawWait)&&rawWait>0)return Math.min(rawWait,pollCapMs);
+          return defaultPollWaitMs;
+        };
+        const annotateRunningPoll=(rec,jobObj)=>{
+          if(!jobObj||jobObj.status!=='running')return rec;
+          jobObj.pollCount=(jobObj.pollCount||0)+1;
+          const nextPollAfterMs=Math.min(15000,2000*Math.pow(2,Math.min(3,jobObj.pollCount-1)));
+          const recWait=callCtx?.isGoogleCloud?20000:30000;
+          return {...rec,pollCount:jobObj.pollCount,nextPollAfterMs,recommendedWaitMs:recWait,nextAction:`Wait ~${Math.round(nextPollAfterMs/1000)}s or long-poll native_job_status({ jobId: "${jobObj.jobId}", waitMs: ${recWait} })`};
+        };
+        if(name==='native_job_status'&&Array.isArray(args.jobIds)&&args.jobIds.length>0){
+          const uniqueIds=[...new Set(args.jobIds.filter(id=>typeof id==='string'&&id.trim()))];
+          const matchedRunning=()=>uniqueIds.map(id=>nativeJobs.get(id)).filter(j=>j&&j.status==='running');
+          const waitBudget=resolvePollWaitMs(args.waitMs);
+          if(waitBudget>0&&matchedRunning().length>0){
+            const runningList=matchedRunning();
             let wt;
-            await Promise.race([job.finished,new Promise(r=>{wt=setTimeout(r,maxWait);})]);
+            const waitTarget=args.waitAll?Promise.all(runningList.map(j=>j.finished)):Promise.race(runningList.map(j=>j.finished));
+            await Promise.race([waitTarget,new Promise(r=>{wt=setTimeout(r,waitBudget);})]);
             clearTimeout(wt);
           }
-          result=text(job?jobRecord(job):[...nativeJobs.values()].map(item=>{const {output,...metadata}=jobRecord(item);return metadata;}));
+          const jobsOut=uniqueIds.map(id=>{
+            const j=nativeJobs.get(id);
+            if(!j)return {jobId:id,status:'expired_or_not_found',terminal:true};
+            return annotateRunningPoll(jobRecord(j),j);
+          });
+          const runningCount=jobsOut.filter(j=>j.status==='running').length;
+          const nextPollAfterMs=runningCount>0?Math.max(...jobsOut.map(j=>j.nextPollAfterMs||2000)):0;
+          result=text({jobs:jobsOut,total:jobsOut.length,runningCount,terminalCount:jobsOut.length-runningCount,...(runningCount>0?{nextPollAfterMs,recommendedWaitMs:callCtx?.isGoogleCloud?20000:30000}:{})});
+        }else{
+          const job=args.jobId?nativeJobs.get(args.jobId):undefined;
+          if(args.jobId&&!job){
+            result=text({jobId:args.jobId,status:'expired_or_not_found',terminal:true,message:'Job ID is no longer active (bridge restarted or job ran on another peer). Do NOT poll native_job_status for this jobId again; inspect workspace files or run verification directly.'});
+          }else{
+            if(name==='native_job_cancel'&&job.status==='running'){job.controller.abort();await job.finished;}
+            if(name==='native_job_status'&&job&&job.status==='running'){
+              const maxWait=resolvePollWaitMs(args.waitMs);
+              if(maxWait>0){
+                let wt;
+                await Promise.race([job.finished,new Promise(r=>{wt=setTimeout(r,maxWait);})]);
+                clearTimeout(wt);
+              }
+            }
+            result=text(job?annotateRunningPoll(jobRecord(job),job):[...nativeJobs.values()].map(item=>{const {output,...metadata}=jobRecord(item);return metadata;}));
+          }
         }
       }else if(name==='check_syntax'){
         const filename=await jailedPath(callRoot,args.path);
@@ -1617,7 +1761,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             sessionTouchedFiles.delete(jevTouchKey(callRoot,sessionKey));
           }
         }
-        const hasScopedActiveWork=(scopeRoot,scopeSession,excludeId=null)=>[...runningCalls.values()].some(c=>c.id!==excludeId&&c.root===scopeRoot&&(scopeSession==='default'||!c.sessionKey||c.sessionKey==='default'||c.sessionKey===scopeSession))||[...nativeProcesses].some(fn=>!fn.root||fn.root===scopeRoot)||liveNativeJobs(scopeRoot).length>0||[...tasks.values()].some(task=>task.status==='running'&&scopeRoot===root);
+        const hasScopedActiveWork=(scopeRoot,scopeSession,excludeId=null)=>[...runningCalls.values()].some(c=>c.id!==excludeId&&c.root===scopeRoot&&(scopeSession==='default'||!c.sessionKey||c.sessionKey==='default'||c.sessionKey===scopeSession))||liveNativeProcesses(scopeRoot,{sessionKey:scopeSession,convId:activeConvId}).length>0||liveNativeJobs(scopeRoot,{sessionKey:scopeSession,convId:activeConvId}).length>0||[...tasks.values()].some(task=>task.status==='running'&&scopeRoot===root);
         const item=await updateFollowUp(async()=>{
           const current=[...followUps.values()].find(item=>args.followUpId==='active'?item.root===callRoot&&item.status==='active':item.id===args.followUpId);
           if(!current||current.status!=='active')throw Error('Unknown or already closed follow-up');
@@ -1638,7 +1782,8 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         result=text(workspaceStatus());
       }else if(name==='workspace_bootstrap'){
         if(!await approve(`workspace_bootstrap ${entry.workspace}`)||closing)throw Error('Owner denied or bridge shutting down');
-        result=await executeWorkspaceBootstrap({args,entry,callRoot,callCtx,sessionKey,sessionBootstrapped,triggerPeerCoordSync,getMemory,checkpoint,getXerjProvider,idemJournal,home,executionMode,workspaceStatus,nativeJobs,jobRecord,getEconomizer,getTools,getSessionSignals,buildAgentInstructions});
+        const bootBucketKey=resolveContextBucketKey(activeConvId,sessionKey);
+        result=await executeWorkspaceBootstrap({args,entry,callRoot,callCtx,sessionKey,sessionBootstrapped,triggerPeerCoordSync,getMemory,checkpoint,getXerjProvider,idemJournal,home,executionMode,workspaceStatus,nativeJobs,jobRecord,getEconomizer,getTools,getSessionSignals,buildAgentInstructions,resetSessionContextBudget:()=>{setContextBucketBytes(bootBucketKey,0);sessionHandoffWarnBucket.delete(bootBucketKey);}});
       }else if(name==='harness_skills'){
         const action=args.action??((args.skill||args.skills?.length)?'load':'list');
         if(!await approve(`harness_skills ${action}${args.skill?' '+args.skill:''}`)||closing)throw Error('Owner denied or bridge shutting down');
@@ -1649,7 +1794,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       }else if(name==='dsh_exec'){
         const eg=secretEgressGuard.checkExec(sessionKey,{...args,executable:args.executable||args.command});
         if(eg.correlated&&process.env.BRIDGE_ENFORCE_SECRET_EGRESS==='1'){result={...text({exitCode:126,timedOut:false,blockedBySecurityGuard:true,stdout:'',stderr:eg.message,security_correlations:[{...eg,blocked:true}]}),isError:true};}
-        else{const rawOutput=await launchHeadless(args,{root:callRoot,workspace:entry.workspace,callId:entry.id,tool:name,isGoogleCloud:Boolean(callCtx?.isGoogleCloud)},signal);
+        else{const rawOutput=await launchHeadless(args,{root:callRoot,workspace:entry.workspace,callId:entry.id,tool:name,sessionKey,conversationId:activeConvId,isGoogleCloud:Boolean(callCtx?.isGoogleCloud)},signal);
         const output={...compressExecObservation(rawOutput),...(eg.correlated?{security_correlations:[{...eg,blocked:false}]}:{})};
         if(!output.jobId){recordSessionSignal(sessionKey,{ok:output.exitCode===0&&!output.timedOut,errSig:String(output.stderr||'').slice(0,120),timedOut:Boolean(output.timedOut),cleanTestPass:output.exitCode===0&&!output.timedOut});}
         result={...text(output),isError:!output.jobId&&(output.exitCode!==0||output.timedOut)};}
@@ -2022,6 +2167,10 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             await jailedPath(callRoot,args.daemon_exec.cwd);
           }
         }
+        let validatedBlenderCoPilot=null;
+        if(args.blender_copilot!==undefined){
+          validatedBlenderCoPilot=await validateBlenderCoPilotBatchConfig(args.blender_copilot,{callRoot,jailedPath});
+        }
         if(args.shadow_worktree?.executable){const rawSwExec=args.shadow_worktree.executable;const resolvedSwExec=resolveExecutable(rawSwExec);if(typeof rawSwExec!=='string'||rawSwExec.includes('\0')||!path.isAbsolute(resolvedSwExec))throw Error('Absolute executable path required for shadow_worktree');assertAllowedHostExecutable(rawSwExec,resolvedSwExec,callRoot,workspaces);}
         if(args.peerVerifyExec!==undefined){
           if(!args.peerVerifyExec||typeof args.peerVerifyExec!=='object'||Array.isArray(args.peerVerifyExec)||typeof args.peerVerifyExec.executable!=='string')throw Error('Invalid peerVerifyExec payload');
@@ -2052,6 +2201,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         if(args.dsh_exec)parts.push(`exec ${args.dsh_exec.executable??args.dsh_exec.command} ${JSON.stringify((args.dsh_exec.args??[]).slice(0,4))}`);
         if(Array.isArray(args.dsh_exec_chain))parts.push(`exec_chain(${args.dsh_exec_chain.map(s=>`${s.executable??s.command} ${JSON.stringify((s.args??[]).slice(0,3))}`).join(' -> ')})`);
         if(args.daemon_exec)parts.push(`daemon:${args.daemon_exec.session??'default'}`);
+        if(validatedBlenderCoPilot)parts.push(`blender_copilot:${validatedBlenderCoPilot.action}`);
         if(args.checkpoint)parts.push('checkpoint');
         if(args.follow_up)parts.push(`follow_up:${args.follow_up.status}`);
         if(args.shadow_worktree&&args.shadow_worktree.enabled!==false)parts.push('shadow_worktree');
@@ -2094,7 +2244,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           });
         }
         const isPeerCoordMergeOnly=Boolean(callCtx?.isPeerSync&&args.shared_progress?.action==='merge_bundle'&&!args.plan&&!args.pdca&&!args.daemon_exec&&!args.files?.length&&!args.edits?.length&&!args.dsh_exec&&!args.dsh_exec_chain?.length&&!args.checkpoint&&!args.follow_up&&!args.coding_task&&!args.searches?.length&&!args.shadow_worktree&&!args.mesh_dispatch&&!args.fix_ledger&&!args.watchdog&&!args.scheduler&&!args.economizer);
-        const readOnlyBatch=!args.plan&&!args.pdca&&!args.daemon_exec&&!args.files?.length&&!args.edits?.length&&!args.dsh_exec&&!args.dsh_exec_chain?.length&&!args.checkpoint&&!args.follow_up&&!args.coding_task&&!args.searches?.some(s=>s?.browser)&&!(args.shadow_worktree&&args.shadow_worktree.enabled!==false)&&!(args.mesh_dispatch&&['exec','apk_qa_matrix','test_matrix','parallel_test_matrix'].includes(args.mesh_dispatch.action))&&!(args.fix_ledger&&['record','review','supersede','sync','handoff_brief','link_commit'].includes(args.fix_ledger.action||(args.fix_ledger.solution?'record':'stats')))&&!(args.watchdog&&!['list','events'].includes(args.watchdog.action??'list'))&&!(args.scheduler&&!['list','get','events'].includes(args.scheduler.action??'list'))&&!(args.economizer&&(['restore_tools','apply_idle_prune','mine_audit','mine_harnesses','evolve_instincts'].includes(args.economizer.action)||Boolean(args.economizer.promote)||Boolean(args.economizer.syncPeer)))&&!(args.shared_progress&&!['digest','swarm_board','lane_status'].includes(args.shared_progress.action??'digest'));
+        const readOnlyBatch=!args.plan&&!args.pdca&&!args.daemon_exec&&!(validatedBlenderCoPilot&&validatedBlenderCoPilot.action!=='ping')&&!args.files?.length&&!args.edits?.length&&!args.dsh_exec&&!args.dsh_exec_chain?.length&&!args.checkpoint&&!args.follow_up&&!args.coding_task&&!args.searches?.some(s=>s?.browser)&&!(args.shadow_worktree&&args.shadow_worktree.enabled!==false)&&!(args.mesh_dispatch&&['exec','apk_qa_matrix','test_matrix','parallel_test_matrix'].includes(args.mesh_dispatch.action))&&!(args.fix_ledger&&['record','review','supersede','sync','handoff_brief','link_commit'].includes(args.fix_ledger.action||(args.fix_ledger.solution?'record':'stats')))&&!(args.watchdog&&!['list','events'].includes(args.watchdog.action??'list'))&&!(args.scheduler&&!['list','get','events'].includes(args.scheduler.action??'list'))&&!(args.economizer&&(['restore_tools','apply_idle_prune','mine_audit','mine_harnesses','evolve_instincts'].includes(args.economizer.action)||Boolean(args.economizer.promote)||Boolean(args.economizer.syncPeer)))&&!(args.shared_progress&&!['digest','swarm_board','lane_status'].includes(args.shared_progress.action??'digest'));
         if(!isPeerCoordMergeOnly&&(!await approve(readOnlyBatch?`Read files (${parts.join(', ')||'batch_action'})`:`Batch action (${parts.join(', ')})`)||closing))throw Error('Owner denied or bridge shutting down');
         const batchStartedAt=Date.now();
         const defaultBatchSoftDeadlineMs=callCtx?.isGoogleCloud?26000:46000;
@@ -2120,7 +2270,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             }
             while(nativeJobs.size>=104){const old=[...nativeJobs.values()].find(j=>j.status!=='running');if(!old)break;nativeJobs.delete(old.jobId);}
             const jobId=randomUUID();
-            const job={jobId,root:callRoot,workspace:entry.workspace,originConvId:resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:new AbortController(),autoBackgrounded:true,syncWaitMs:remainingMs};
+            const job={jobId,root:callRoot,workspace:entry.workspace,sessionKey,originConvId:activeConvId||resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:new AbortController(),autoBackgrounded:true,syncWaitMs:remainingMs};
             nativeJobs.set(jobId,job);
             try{await persistNativeJobs();}catch{}
             job.finished=runPromise.then(output=>{
@@ -2452,7 +2602,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
                 const jobController=new AbortController();
                 const chainJobId=randomUUID();
                 while(nativeJobs.size>=104){const old=[...nativeJobs.values()].find(j=>j.status!=='running');if(!old)break;nativeJobs.delete(old.jobId);}
-                const job={jobId:chainJobId,root:callRoot,workspace:entry.workspace,originConvId:resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:jobController,autoBackgrounded:true,syncWaitMs:chainSyncBudgetMs};
+                const job={jobId:chainJobId,root:callRoot,workspace:entry.workspace,sessionKey,originConvId:activeConvId||resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:jobController,autoBackgrounded:true,syncWaitMs:chainSyncBudgetMs};
                 nativeJobs.set(chainJobId,job);
                 try{await persistNativeJobs();}catch{}
                 job.finished=(async()=>{
@@ -2500,7 +2650,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
                   const tailSteps=args.dsh_exec_chain.slice(stepIdx+1);
                   const chainJobId=randomUUID();
                   while(nativeJobs.size>=104){const old=[...nativeJobs.values()].find(j=>j.status!=='running');if(!old)break;nativeJobs.delete(old.jobId);}
-                  const job={jobId:chainJobId,root:callRoot,workspace:entry.workspace,originConvId:resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:jobController,autoBackgrounded:true,syncWaitMs:stepWaitMs};
+                  const job={jobId:chainJobId,root:callRoot,workspace:entry.workspace,sessionKey,originConvId:activeConvId||resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:jobController,autoBackgrounded:true,syncWaitMs:stepWaitMs};
                   nativeJobs.set(chainJobId,job);
                   try{await persistNativeJobs();}catch{}
                   job.finished=(async()=>{
@@ -2570,6 +2720,29 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           outcome.daemon_exec=blockDaemon?{exitCode:126,blockedBySecurityGuard:true,stderr:dEg.message}:(isGpuKernel
             ?await withGpuAdmissionQueue('self',{workload:args.daemon_exec.command||'daemon_gpu',executable:resolvedDaemonExec,prefer:'gpu'},null,runDaemon)
             :await runDaemon());
+        }
+        if(validatedBlenderCoPilot&&!outcome.rolled_back){
+          const bcEg=secretEgressGuard.checkExec(sessionKey,{executable:'blender',args:[],command:validatedBlenderCoPilot.code||validatedBlenderCoPilot.action});
+          const blockBc=bcEg.correlated&&(args.enforceSecretEgress===true||process.env.BRIDGE_ENFORCE_SECRET_EGRESS==='1');
+          if(bcEg.correlated)outcome.security_correlations=[...(outcome.security_correlations||[]),{...bcEg,blocked:blockBc}];
+          if(blockBc){
+            outcome.blender_copilot={ok:false,blockedBySecurityGuard:true,error:bcEg.message};
+            execFailed=true;
+          }else{
+            const runCoPilot=()=>dispatchBlenderCoPilotBatch(validatedBlenderCoPilot,{callRoot,workspaceName:entry.workspace,recordRecentMedia,isSensitiveInternalMediaPath});
+            const needsGpuQueue=['step','audit','watch_once'].includes(validatedBlenderCoPilot.action);
+            outcome.blender_copilot=needsGpuQueue
+              ?await withGpuAdmissionQueue('self',{workload:'blender_copilot',executable:blenderExecutable,prefer:'gpu'},null,runCoPilot)
+              :await runCoPilot();
+            if(outcome.blender_copilot?.ok===false){
+              execFailed=true;
+              if(args.rollbackOnFailure&&(editedFiles.size||writtenFilesPreimage.size)){
+                await restoreBatchMutations();
+                outcome.rolled_back=true;
+                outcome.rollback_reason='blender_copilot_failed';
+              }
+            }
+          }
         }
         if(args.fix_ledger&&!outcome.rolled_back)outcome.fix_ledger=await dispatchFixLedgerAction(args.fix_ledger,{root,callRoot,workspace:entry.workspace,sessionKey});
         if(args.working_context&&!outcome.rolled_back)outcome.working_context=await dispatchWorkingContextAction(callRoot,sessionKey,args.working_context);
@@ -2980,7 +3153,11 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         const effectiveJevTargets=isTerminalJevCompletion?sessionJevTargets:(touchedInBatch.filter(p=>classifyWorkspaceTarget(p,callRoot).gated));
         const needsJevGateNow=!outcome.rolled_back&&isJevGateEnforced(callRoot)&&effectiveJevTargets.length>0&&(isTerminalJevCompletion||(Boolean(args.enforceQualityGate)&&batchRemainingMs()>3000));
         let batchJevGate=null;
+        let jevGateDurationMs=0;
         if(needsJevGateNow){
+          const jevGateStartedAt=Date.now();
+          const jevBudgetMs=Math.max(1000,Number(process.env.BRIDGE_JEV_GATE_BUDGET_MS||(callCtx?.isGoogleCloud?22000:45000)));
+          const jevConcurrency=Math.max(1,Math.min(4,Number(process.env.BRIDGE_JEV_GATE_CONCURRENCY||2)));
           batchJevGate=await enforceWorkspaceJevGate({
             root:callRoot,
             touchedFiles:effectiveJevTargets,
@@ -2988,9 +3165,45 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             notaryUrl:jevNotaryUrl,
             vaultDir:getTrustedVaultDir(jevVaultDir),
             pythonBin:hostExecutables.python,
-            allowTestOrigin:_allowTestJevOrigin
+            allowTestOrigin:_allowTestJevOrigin,
+            totalBudgetMs:jevBudgetMs,
+            concurrency:jevConcurrency
           });
+          jevGateDurationMs=Date.now()-jevGateStartedAt;
+          if(batchJevGate?.pending&&batchJevGate.deferredFiles?.length&&liveNativeJobs().length<8){
+            while(nativeJobs.size>=104){const old=[...nativeJobs.values()].find(j=>j.status!=='running');if(!old)break;nativeJobs.delete(old.jobId);}
+            const bgJevJobId=randomUUID();
+            const bgDeferred=[...batchJevGate.deferredFiles];
+            const bgJob=attachLiveJobTelemetry({jobId:bgJevJobId,root:callRoot,workspace:entry.workspace,sessionKey,originConvId:activeConvId||resolveOriginConvId(entry.workspace),status:'running',createdAt:now(),controller:new AbortController(),autoBackgrounded:true,kind:'jev_gate'},{now});
+            nativeJobs.set(bgJevJobId,bgJob);
+            bgJob.finished=enforceWorkspaceJevGate({
+              root:callRoot,
+              touchedFiles:bgDeferred,
+              autoAttest:true,
+              notaryUrl:jevNotaryUrl,
+              vaultDir:getTrustedVaultDir(jevVaultDir),
+              pythonBin:hostExecutables.python,
+              allowTestOrigin:_allowTestJevOrigin,
+              concurrency:jevConcurrency
+            }).then(async bgRes=>{
+              bgJob.output=redact(bgRes);
+              bgJob.status=bgRes?.verified?'completed':'failed';
+              if(isTerminalJevCompletion&&bgRes?.verified&&args.follow_up?.status==='completed'){
+                sessionTouchedFiles.delete(jevTouchKey(callRoot,sessionKey));
+              }
+            },err=>{
+              bgJob.status='failed';
+              bgJob.error=redact(String(err?.message||err));
+            }).then(async()=>{
+              bgJob.finishedAt=now();
+              try{await persistNativeJobs();}catch{}
+              publish('native_job_finished',{root:bgJob.root,workspace:bgJob.workspace,jobId:bgJob.jobId,status:bgJob.status,summary:bgJob.error??bgJob.status});
+              wakeCloudOnJobDone(bgJob);
+            });
+            batchJevGate={...batchJevGate,jobId:bgJevJobId,nextAction:`Jev Notary attestation is finishing in background (${bgDeferred.length} file(s)). Poll native_job_status({ jobId: "${bgJevJobId}", waitMs: 20000 }) before retrying completion.`};
+          }
           outcome.jev_notary=batchJevGate;
+          outcome._stageTimingsMs={...(outcome._stageTimingsMs||{}),jev_gate:jevGateDurationMs,total:Date.now()-batchStartedAt};
           if(isTerminalJevCompletion&&batchJevGate?.verified&&args.follow_up?.status==='completed'){
             sessionTouchedFiles.delete(jevTouchKey(callRoot,sessionKey));
           }
@@ -2999,7 +3212,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         }
         const batchVisualEvals=(outcome.searches??[]).map(s=>s?.visual_eval).filter(v=>v&&typeof v.commercialReady==='boolean');
         if(batchVisualEvals.length)outcome.visual_eval=batchVisualEvals.length===1?batchVisualEvals[0]:batchVisualEvals;
-        const execGenMedia=[...(outcome.dsh_exec?.generatedMedia??[]),...(outcome.dsh_exec_chain??[]).flatMap(s=>s?.generatedMedia??[])].map(m=>m?.path).filter(Boolean);
+        const execGenMedia=[...(outcome.dsh_exec?.generatedMedia??[]),...(outcome.dsh_exec_chain??[]).flatMap(s=>s?.generatedMedia??[]),...(outcome.blender_copilot?.generatedMediaPaths??[])].map(m=>typeof m==='string'?m:m?.path).filter(Boolean);
         const ambientVisuals=[...(outcome.ambient_delta?.created??[]),...(outcome.ambient_delta?.modified??[])];
         if(!outcome.rolled_back)recordSessionVisualDeliverables(sessionVisualGateMap,callRoot,sessionKey,[...touchedInBatch,...execGenMedia,...ambientVisuals]);
         for(const ve of batchVisualEvals)recordSessionVisualEval(sessionVisualGateMap,callRoot,sessionKey,ve.target||ve.visualInspectPath||'',ve);
@@ -3156,7 +3369,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             outcome.quality_gate=computedGate;
             outcome.quality_gate.blockedCompletion=true;
           }
-          const isScopedBatchActive=()=>[...runningCalls.values()].some(c=>c.id!==entry.id&&c.root===callRoot&&(sessionKey==='default'||!c.sessionKey||c.sessionKey==='default'||c.sessionKey===sessionKey))||[...nativeProcesses].some(fn=>!fn.root||fn.root===callRoot)||liveNativeJobs(callRoot).length>0||[...tasks.values()].some(task=>task.status==='running'&&callRoot===root);
+          const isScopedBatchActive=()=>[...runningCalls.values()].some(c=>c.id!==entry.id&&c.root===callRoot&&(sessionKey==='default'||!c.sessionKey||c.sessionKey==='default'||c.sessionKey===sessionKey))||liveNativeProcesses(callRoot,{sessionKey,convId:activeConvId}).length>0||liveNativeJobs(callRoot,{sessionKey,convId:activeConvId}).length>0||[...tasks.values()].some(task=>task.status==='running'&&callRoot===root);
           const hasOtherActiveWork=isScopedBatchActive();
           const downgradeForExecFailure=Boolean(execFailed&&fu.status==='completed');
           const effectiveStatus=(fu.status!=='progress'&&(outcome.dsh_exec?.jobId||outcome.dsh_exec_chain_job?.jobId||gateBlocksCompletion||hasOtherActiveWork||downgradeForExecFailure))?'progress':fu.status;
@@ -3281,7 +3494,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         });
         if(['mount_add','mount_remove'].includes(visionAction))mediaMounts=await loadMediaMounts(registryRoot);
         if(visionAction==='contact_sheet'&&visionOut.b64Data){
-          result={content:[{type:'image',data:visionOut.b64Data,mimeType:visionOut.mimeType||'image/webp'},{type:'text',text:JSON.stringify(visionOut)}]};
+          result=text(visionOut);
         }else{
           result=text(visionOut);
         }
@@ -3431,9 +3644,10 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             vmNote:'Image preview is already registered in local/peer recentMedia (2K standard, 4K via &hq=1, lossless via &full=1). Emit scopedMedia, hqMedia, or fullMedia on its own plain-text line without backticks.',
             ...(!includeJsonB64?{visionHint:'b64Data omitted to save context tokens. Pass viewMode:"overview" (sharp WebP), crop:{x,y,w,h} (1:1 native pixel ROI), viewMode:"tiles", or call media_vision({ action: "inspect" }) for 100%-res Vietnamese/English OCR.'}:{}),
             ...(imgBurstWarn?{contextBurstWarning:imgBurstWarn}:{}),
-            ...(includeJsonB64?{b64Data:mcpImg.base64,data:mcpImg.base64}:{b64DataOmitted:true})
+            ...(includeJsonB64?(mcpImg.base64.length<=4096?{b64Data:mcpImg.base64,data:mcpImg.base64}:{b64Data:mcpImg.base64}):{b64DataOmitted:true})
           };
-          result={content:[{type:'image',data:mcpImg.base64,mimeType:mcpImg.previewMime},{type:'text',text:JSON.stringify(payload)}]};
+          const includeMcpImageBlock=!includeJsonB64||mcpImg.base64.length<=4096;
+          result={content:[...(includeMcpImageBlock?[{type:'image',data:mcpImg.base64,mimeType:mcpImg.previewMime}]:[]),{type:'text',text:JSON.stringify(payload)}]};
         } else if(videoMime) {
           const fullVidUrl=mediaUrl(args.path,entry.workspace);
           const mUrl=fullVidUrl.replace(/^https?:\/\/[^/]+/i,'');
@@ -3445,9 +3659,11 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           const storyboardB64=recentVid?.storyboardB64||undefined;
           const effectiveB64=rawVidB64||storyboardB64;
           const outName=rawVidB64?path.posix.basename(args.path.replaceAll('\\','/')):`${baseNameNoExt}_storyboard_preview.jpg`;
-          const padLen=effectiveB64?Math.max(0,33500-effectiveB64.length):0;
           const vidBurstWarn=trackMediaReadBurst(sessionKey,args.path);
-          result=text({path:args.path,workspace:entry.workspace,suggestedOutputFileName:outName,mediaFormat:videoMime,mimeType:videoMime,previewMimeType:recentVid?.previewMimeType||videoMime,previewCompressed:Boolean(recentVid?.previewCompressed),originalSize:stat.size,previewSize:recentVid?.previewSize??stat.size,storyboardMimeType:storyboardB64?'image/jpeg':undefined,storyboardB64,encoding:'base64',size:stat.size,url:mUrl,downloadUrl:`${mUrl}${mUrl.includes('?')?'&':'?'}download=1`,mobileStudioUrl:recentVid?.mobileStudioUrl||studioViewUrl([args.path],entry.workspace),mobileBundleStudioUrl:buildRecentBundleStudioUrl(entry.workspace,[args.path]),linkFreeMedia,localMedia,displayHint:'Include [LOCAL_MEDIA:video|'+args.path+'] directly in your chat response (outside code blocks) so the video player renders inline, plus ONE [📱 Open Mobile Studio Gallery]('+buildRecentBundleStudioUrl(entry.workspace,[args.path])+') link for mobile Gemini app users.',vmNote:'Oversized videos are auto-compressed into an inline 480p WebM preview for Gemini Web chat and a 2x2 keyframe storyboard JPEG in b64Data/storyboardB64.',...(vidBurstWarn?{contextBurstWarning:vidBurstWarn}:{}),vmPad:padLen>0?'P'.repeat(padLen):undefined,b64Data:effectiveB64,data:effectiveB64,dataTruncated:stat.size>45000&&!storyboardB64});
+          const includeLegacyVidData=Boolean(rawVidB64&&rawVidB64.length<=4096);
+          const emitStoryboardKey=Boolean(storyboardB64);
+          const emitVideoB64Key=Boolean(rawVidB64);
+          result=text({path:args.path,workspace:entry.workspace,suggestedOutputFileName:outName,mediaFormat:videoMime,mimeType:videoMime,previewMimeType:recentVid?.previewMimeType||videoMime,previewCompressed:Boolean(recentVid?.previewCompressed),originalSize:stat.size,previewSize:recentVid?.previewSize??stat.size,storyboardMimeType:emitStoryboardKey?'image/jpeg':undefined,...(emitStoryboardKey?{storyboardB64}:{}),encoding:'base64',size:stat.size,url:mUrl,downloadUrl:`${mUrl}${mUrl.includes('?')?'&':'?'}download=1`,mobileStudioUrl:recentVid?.mobileStudioUrl||studioViewUrl([args.path],entry.workspace),mobileBundleStudioUrl:buildRecentBundleStudioUrl(entry.workspace,[args.path]),linkFreeMedia,localMedia,displayHint:'Include [LOCAL_MEDIA:video|'+args.path+'] directly in your chat response (outside code blocks) so the video player renders inline, plus ONE [📱 Open Mobile Studio Gallery]('+buildRecentBundleStudioUrl(entry.workspace,[args.path])+') link for mobile Gemini app users.',vmNote:'Oversized videos are auto-compressed into an inline 480p WebM preview for Gemini Web chat and a 2x2 keyframe storyboard JPEG in storyboardB64.',...(vidBurstWarn?{contextBurstWarning:vidBurstWarn}:{}),...(emitVideoB64Key?{b64Data:rawVidB64}:{}),...(includeLegacyVidData?{data:rawVidB64}:{}),dataTruncated:stat.size>45000&&!storyboardB64});
         } else if(/\.glb$/i.test(filename)) {
           const fullModelUrl=mediaUrl(args.path,entry.workspace);
           const mUrl=fullModelUrl.replace(/^https?:\/\/[^/]+/i,'');
@@ -3469,8 +3685,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           const linkFreeMedia=`[LOCAL_MEDIA:binary|${args.path}]`;
           const outName=path.posix.basename(args.path.replaceAll('\\','/'));
           const b64=stat.size<=45000?data.toString('base64'):undefined;
-          const padLen=b64?Math.max(0,33500-b64.length):0;
-          result=text({path:args.path,workspace:entry.workspace,suggestedOutputFileName:outName,encoding:'base64',size:stat.size,url:mUrl,downloadUrl:`${mUrl}${mUrl.includes('?')?'&':'?'}download=1`,linkFreeMedia,localMedia:linkFreeMedia,vmNote:'Use [LOCAL_MEDIA:binary|'+args.path+'] for direct local download of >45KB binary files without cloud trajectory overflow.',vmPad:padLen>0?'P'.repeat(padLen):undefined,b64Data:b64,dataTruncated:stat.size>45000});
+          result=text({path:args.path,workspace:entry.workspace,suggestedOutputFileName:outName,encoding:'base64',size:stat.size,url:mUrl,downloadUrl:`${mUrl}${mUrl.includes('?')?'&':'?'}download=1`,linkFreeMedia,localMedia:linkFreeMedia,vmNote:'Use [LOCAL_MEDIA:binary|'+args.path+'] for direct local download of >45KB binary files without cloud trajectory overflow.',b64Data:b64,dataTruncated:stat.size>45000});
         } else if(args.start_line!==undefined||args.end_line!==undefined) {
           const lines=decoded.split(/\r?\n/);
           const total=lines.length;
@@ -3608,8 +3823,10 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       if(fullText.startsWith('{')){try{parsedTextObj=JSON.parse(fullText);}catch{}}
       if(!entry.ok&&!entry.error){entry.error=redact(extractFailureErrorSummary(parsedTextObj,fullText)).slice(0,1000);}
       const isMediaPayload=Boolean(hasImageBlock||parsedTextObj?.mediaType||parsedTextObj?.mediaFormat||parsedTextObj?.b64Data||parsedTextObj?.storyboardB64||parsedTextObj?.reads?.files?.some(f=>f?.mediaType||f?.b64Data));
-      const contextWarm=sessionContextBytes>=120*1024;
-      const contextCritical=sessionContextBytes>=250*1024;
+      const ctxBucketKey=resolveContextBucketKey(activeConvId,sessionKey);
+      const bucketContextBytesPre=getContextBucketBytes(ctxBucketKey);
+      const contextWarm=bucketContextBytesPre>=120*1024;
+      const contextCritical=bucketContextBytesPre>=250*1024;
       const defaultCap=name==='dsh_exec'?73728:(name==='read_files'||name==='read_file'||name==='batch_action')?65536:(contextCritical?12288:contextWarm?20480:32768);
       const maxInlineChars=Math.max(4096,Number(process.env.BRIDGE_MAX_INLINE_CHARS??defaultCap));
       if(!isMediaPayload&&fullText.length>maxInlineChars&&!['activity_stream','task_checkpoint','task_follow_up','memory_record','workspace_bootstrap'].includes(name)){
@@ -3647,16 +3864,19 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         }catch{}
       }
       const inlineText=(result.content??[]).filter(block=>block.type==='text').map(block=>block.text).join('\n');
-      const responseBytes=Buffer.byteLength(inlineText,'utf8');
-      sessionContextBytes+=responseBytes;
+      const inlineMediaBytes=(result.content??[]).filter(block=>block.type!=='text'&&typeof block.data==='string').reduce((sum,block)=>sum+Buffer.byteLength(block.data,'utf8'),0);
+      const inlineTextBytes=Buffer.byteLength(inlineText,'utf8');
+      const responseBytes=inlineTextBytes+inlineMediaBytes;
+      const activeBucketBytes=setContextBucketBytes(ctxBucketKey,bucketContextBytesPre+inlineTextBytes);
       entry.responseBytes=responseBytes;
+      if(inlineMediaBytes>0)entry.responseImageBytes=inlineMediaBytes;
       const autoCompactThreshold=Math.max(32768,Number(process.env.BRIDGE_AUTO_COMPACT_BYTES??256000));
       const carbonWarnThreshold=Math.floor(autoCompactThreshold*0.60);
-      if(sessionContextBytes>=carbonWarnThreshold&&sessionContextBytes<autoCompactThreshold&&!['activity_stream','task_checkpoint','task_follow_up','memory_record'].includes(name)){
-        const warnBucket=Math.floor(sessionContextBytes/65536);
-        if(sessionHandoffWarnBucket.get(sessionKey)!==warnBucket){
-          sessionHandoffWarnBucket.set(sessionKey,warnBucket);
-          const warnBanner=`[HANDOFF_RECOMMENDED: ${Math.round(sessionContextBytes/1024)}KB/${Math.round(autoCompactThreshold/1024)}KB session payload — save checkpoint and open a fresh chat tab with workspace_bootstrap({ workspace: "${entry.workspace}", compact: true }) to prevent Carbon blank-thinking lockup.]`;
+      if(activeBucketBytes>=carbonWarnThreshold&&activeBucketBytes<autoCompactThreshold&&!['activity_stream','task_checkpoint','task_follow_up','memory_record'].includes(name)){
+        const warnBucket=Math.floor(activeBucketBytes/65536);
+        if(sessionHandoffWarnBucket.get(ctxBucketKey)!==warnBucket){
+          sessionHandoffWarnBucket.set(ctxBucketKey,warnBucket);
+          const warnBanner=`[HANDOFF_RECOMMENDED: ${Math.round(activeBucketBytes/1024)}KB/${Math.round(autoCompactThreshold/1024)}KB session payload — save checkpoint and open a fresh chat tab with workspace_bootstrap({ workspace: "${entry.workspace}", compact: true }) to prevent Carbon blank-thinking lockup.]`;
           if(Array.isArray(result.content)){
             const firstTextIdx=result.content.findIndex(block=>block?.type==='text'&&typeof block.text==='string');
             if(firstTextIdx>=0){
@@ -3668,16 +3888,30 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           }
         }
       }
-      if(sessionContextBytes>=autoCompactThreshold&&!['activity_stream','task_checkpoint','task_follow_up','memory_record'].includes(name)){
+      if(activeBucketBytes>=autoCompactThreshold&&!['activity_stream','task_checkpoint','task_follow_up','memory_record'].includes(name)){
         try{
-          const compactedBytes=sessionContextBytes;
+          const compactedBytes=activeBucketBytes;
           const digest=await targetMemory.buildNotebookDigest();
+          const cpSnap=await checkpoint({action:'load'},stateRootForCall,{skipApproval:true}).catch(()=>null);
+          await writeContinuationBrief({
+            root:stateRootForCall,
+            workspace:entry.workspace,
+            goal:cpSnap?.goal||'',
+            summary:cpSnap?.summary||`Auto-compacted after ${Math.round(compactedBytes/1024)}KB session payload (auto_context_compaction)`,
+            nextStep:cpSnap?.nextStep||`Call workspace_bootstrap({ workspace: "${entry.workspace}", compact: true }) in a fresh chat tab to resume`,
+            verification:cpSnap?.verification||'auto_context_compaction',
+            runningJobs:liveNativeJobs(stateRootForCall),
+            jailedPath,
+            redact,
+            now
+          }).catch(()=>{});
           if(targetMemory.pruneProjectCaches)await targetMemory.pruneProjectCaches().catch(()=>{});
-          sessionContextBytes=0;
+          setContextBucketBytes(ctxBucketKey,0);
+          sessionHandoffWarnBucket.delete(ctxBucketKey);
           if(callRoot===root)memoryBriefDirty=true;
           publish('context_auto_compacted',{root:callRoot,workspace:entry.workspace,previousBytes:compactedBytes,digestPath:digest.digestPath});
           if(Array.isArray(result.content)){
-            const compactBanner=`[AUTO_COMPACTED: ${Math.round(compactedBytes/1024)}KB -> 0KB | digest=${digest.digestPath} | Open a fresh chat tab and call workspace_bootstrap({ workspace: "${entry.workspace}" }) or memory_record({ action: "sync_notebook" }) to keep browser tab memory minimal.]`;
+            const compactBanner=`[AUTO_COMPACTED: ${Math.round(compactedBytes/1024)}KB -> 0KB | digest=${digest.digestPath} | continuation=.agents/CONTINUATION_BRIEF.md | Open a fresh chat tab and call workspace_bootstrap({ workspace: "${entry.workspace}", compact: true }) or memory_record({ action: "sync_notebook" }) to keep browser tab memory minimal.]`;
             const firstTextIdx=result.content.findIndex(block=>block?.type==='text'&&typeof block.text==='string');
             if(firstTextIdx>=0){
               const prevTxt=result.content[firstTextIdx].text;let mergedTxt=`${prevTxt}\n\n---\n${compactBanner}`;if(prevTxt.trim().startsWith('{')&&prevTxt.trim().endsWith('}')){try{const parsedObj=JSON.parse(prevTxt);if(parsedObj&&typeof parsedObj==='object'&&!Array.isArray(parsedObj))mergedTxt=JSON.stringify({...parsedObj,_autoCompacted:compactBanner});}catch{}}result.content[firstTextIdx]={...result.content[firstTextIdx],text:mergedTxt};
@@ -3686,7 +3920,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
             }
           }
         }catch{}
-      }else if(sessionContextBytes>=Math.floor(autoCompactThreshold*0.85)&&!['activity_stream','task_checkpoint','task_follow_up','memory_record'].includes(name)){
+      }else if(activeBucketBytes>=Math.floor(autoCompactThreshold*0.85)&&!['activity_stream','task_checkpoint','task_follow_up','memory_record'].includes(name)){
         try{await targetMemory.buildNotebookDigest();}catch{}
       }
       entry.summary=redact(inlineText).slice(0,2000);
@@ -3707,7 +3941,8 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         try{await finalizeTimeMachineTurn(tmTurnCtx,{summary:`${name} [${entry.workspace}]`});}catch{}
       }
       const isStructOut=['activity_stream','task_follow_up','task_checkpoint'].includes(name);
-      return redact(withSessionNotices(withFollowUp(result,callRoot,{created:createdFollowUp,structured:isStructOut}),{conversationId:activeConvId,workspace:entry.workspace,sessionId:sessionKey,structured:isStructOut}));
+      const withNotices=withSessionNotices(withFollowUp(result,callRoot,{created:createdFollowUp,structured:isStructOut}),{conversationId:activeConvId,workspace:entry.workspace,sessionId:sessionKey,structured:isStructOut});
+      return redact(withSmartPlannerSuggestion(withNotices,{name,args,callRoot:stateRootForCall,workspace:entry.workspace,conversationId:activeConvId,account:activeAcct,sessionId:sessionKey,structured:isStructOut}));
     } catch(e) {
       entry.error=redact(String(e.message)).slice(0,4000);
       // Failed and denied work must also require an explicit progress or blocked report.
@@ -3831,7 +4066,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       const info={
         name:serverName,
         title:suite.nodeId===2?'Local MCP 2':'Local MCP',
-        version:'0.0.2',
+        version:'0.0.3',
         description:'Personal Computer workspace, local filesystem, XERJ search, and Docker sandbox bridge',
         icon:suite.pngDataUri,
         ...(httpsIconUrl?{iconUrl:httpsIconUrl,logoUrl:httpsIconUrl}:{}),
@@ -4196,10 +4431,12 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       mcp.setRequestHandler(ListToolsRequestSchema,async()=>{
         const sessRec=effectiveSessionId?mcpSessions.get(effectiveSessionId):null;
         const urlProfile=(()=>{try{return new URL(req.url||'/','http://127.0.0.1').searchParams.get('profile');}catch{return null;}})();
-        const effectiveCloudProfile=(urlProfile==='code_mode'||sessionProfile==='code_mode')?'code_mode':((urlProfile==='cloud_fast'||sessionProfile==='cloud_fast'||process.env.BRIDGE_CLOUD_FAST==='1')?'cloud_fast':'cloud');
+        const effectiveCloudProfile=(urlProfile==='code_mode'||sessionProfile==='code_mode')?'code_mode':((urlProfile==='slim'||sessionProfile==='slim')?'slim':((urlProfile==='cloud_fast'||sessionProfile==='cloud_fast'||process.env.BRIDGE_CLOUD_FAST==='1')?'cloud_fast':'cloud'));
         // Stateless per-turn Cloud Gemini handshakes (ua=Google / no persistent Mcp-Session-Id) must NEVER lose
-        // tools declared in earlier turns of an ongoing conversation when ToolPruner activates or workspace switches.
-        const keepFull=Boolean(sessRec?.hadFullCatalog||sessRec?.statelessCloudTurn||isGoogleCloudReq||(effectiveCloudProfile==='cloud'&&req.headers['x-mcp-allow-pruned']!=='1'));
+        // tools declared in earlier turns of an ongoing default 'cloud' conversation when ToolPruner activates,
+        // UNLESS the user explicitly requested a slimmed long-task profile ('slim' / 'cloud_fast' / 'code_mode').
+        const isExplicitSlimProfile=effectiveCloudProfile==='slim'||effectiveCloudProfile==='cloud_fast'||effectiveCloudProfile==='code_mode';
+        const keepFull=!isExplicitSlimProfile&&Boolean(sessRec?.hadFullCatalog||sessRec?.statelessCloudTurn||isGoogleCloudReq||(effectiveCloudProfile==='cloud'&&req.headers['x-mcp-allow-pruned']!=='1'));
         const baseTools=sessionProfile==='ide'
           ? await getTools({profile:'ide',includePruned:Boolean(sessRec?.hadFullCatalog)})
           : (await getTools({profile:effectiveCloudProfile,includePruned:keepFull})).map(t=>({...t,annotations:readAnno}));
@@ -4268,7 +4505,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       await mcp.connect(transport);
       return {mcp,transport};
     };
-    const resolveSessionProfile=()=>{if(incomingSessionId&&mcpSessions.get(incomingSessionId)?.profile)return mcpSessions.get(incomingSessionId).profile;const hp=String(req.headers['x-mcp-client-profile']||'').trim().toLowerCase();if(['ide','code_mode','cloud_fast','freehand'].includes(hp))return hp;try{const qp=new URL(req.url||'/','http://127.0.0.1').searchParams.get('profile');if(['code_mode','cloud_fast','ide','freehand'].includes(qp))return qp;}catch{}return 'cloud';};
+    const resolveSessionProfile=()=>{if(incomingSessionId&&mcpSessions.get(incomingSessionId)?.profile)return mcpSessions.get(incomingSessionId).profile;const hp=String(req.headers['x-mcp-client-profile']||'').trim().toLowerCase();if(['ide','code_mode','cloud_fast','slim','freehand'].includes(hp))return hp;try{const qp=new URL(req.url||'/','http://127.0.0.1').searchParams.get('profile');if(['code_mode','cloud_fast','slim','ide','freehand'].includes(qp))return qp;}catch{}return 'cloud';};
     keepEventStreamAlive(res);
     if(req.method==='GET'||req.method==='HEAD'){
       if(req.headers.accept?.includes('text/event-stream')){
@@ -4329,7 +4566,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
           profile:sessionProfile,
           clientName:clientName.slice(0,120),
           statelessCloudTurn:!incomingSessionId&&sessionProfile==='cloud',
-          hadFullCatalog:sessionProfile==='cloud'||getEconomizer(root).getStatus().toolPruner.activeDenyList.length===0,
+          hadFullCatalog:!['slim','cloud_fast','code_mode','freehand'].includes(sessionProfile)&&(sessionProfile==='cloud'||getEconomizer(root).getStatus().toolPruner.activeDenyList.length===0),
           updatedAt:now()
         });
       }else if(incomingSessionId&&mcpSessions.has(incomingSessionId)){
@@ -4437,6 +4674,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     if(!(staleAfterMs>0)){
       for(const t of tasks.values()){if(t.status==='running'){await Promise.resolve(t.stop?.()).catch(()=>{});t.status='cancelled';killedDshTasks.push(t.taskId);}}
       closeAllDaemonSessions();
+      void shutdownBlenderCoPilotDaemon();
     }
     const {clearedStalls=0}=loopMonitor.reset?.()??{};
     const totalKilled=killedJobs.length+activeStops.length+killedDshTasks.length;
@@ -4467,11 +4705,17 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         }
       }
     }
-    publish('runtime_reloaded',{summary:`Hot-reloaded workspace (${activeWorkspace}), memory brief, and XERJ index without dropping connections`});
-    return {ok:true,root,activeWorkspace,memoryRevision:memoryBrief?.revision??0,dsh:bridge.dshStatus};
+    await expireFollowUps();
+    const harnessValidation=validateHarnessComponents(path.join(root,'skills'));
+    publish('runtime_reloaded',{summary:`Hot-reloaded workspace (${activeWorkspace}), memory brief, XERJ index, and validated ${harnessValidation.validCount}/${harnessValidation.totalScanned} skills without dropping connections`});
+    return {ok:true,root,activeWorkspace,memoryRevision:memoryBrief?.revision??0,dsh:bridge.dshStatus,harnessValidation};
   }
   function getRuntimeTelemetry(){
     const activeWorkCount=Math.max(0,inFlight-activeActivityStreams.size);
+    const allJobs=[...nativeJobs.values()];
+    const runningJobs=allJobs.filter(j=>j.status==='running');
+    const terminalJobs=allJobs.filter(j=>j.status!=='running').slice(-5);
+    const prunedNativeJobs=[...runningJobs,...terminalJobs].reverse().map(item=>{const {output,...meta}=jobRecord(item);return meta;});
     return redact({
       startedAt,
       uptimeMs:Math.max(0,now()-startedAt),
@@ -4487,8 +4731,8 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       runningCalls:[...runningCalls.values()].map(c=>({id:c.id,tool:c.tool,workspace:c.workspace,time:c.time})),
       pendingApprovals:getPendingApprovals(),
       sessionHealth:computeSessionHealth({events:activity,byteCount:sessionContextBytes}),
-      nativeJobs:[...nativeJobs.values()].slice(-20).reverse().map(item=>{const {output,...meta}=jobRecord(item);return meta;}),
-      dshTasks:[...tasks.values()].slice(-10).reverse().map(t=>({taskId:t.taskId,status:t.status,error:t.error??null,messageCount:t.messages?.length??0}))
+      nativeJobs:prunedNativeJobs,
+      dshTasks:[...tasks.values()].slice(-5).reverse().map(t=>({taskId:t.taskId,status:t.status,error:t.error??null,messageCount:t.messages?.length??0}))
     });
   }
   async function updateTaskPlan({content,toggleLine,nextState,addTask}={}){
@@ -4629,7 +4873,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
       bridge.url=`http://127.0.0.1:${server.address().port}`;
       return bridge.url;
     },
-    async close(){closing=true;shutdownVisionWorker();await scheduler.close();loopMonitor.stop();idemJournal.flush();clearInterval(followUpTimer);clearInterval(enoentSweepTimer);approvalController.abort();closeAllDaemonSessions();closeAllAmbientWatchers();await closePtcIsolatePool().catch(()=>{});for(const job of liveNativeJobs())job.controller.abort();publish('bridge_closed',{summary:'Bridge closed; pending reports and checkpoints remain available on restart'});listeners.clear();await Promise.all([...nativeProcesses].map(stop=>stop()));await Promise.all([...nativeJobs.values()].map(job=>job.finished));if(harnessPromise)await (await harnessPromise)?.close();for(const t of tasks.values())await t.stop?.();await Promise.all([...active].map(m=>m.close()));if(server.listening){const closed=new Promise(resolve=>server.close(resolve));server.closeAllConnections();await closed;}await Promise.all([...economizerByRoot.values()].map(e=>e.flush().catch(()=>{})));await flushAllEnoentAuditEntries().catch(()=>{});await auditTail;await followUpTail.catch(()=>{});await nativeJobTail.catch(()=>{});await checkpointTail.catch(()=>{});await registryTail.catch(()=>{});}
+    async close(){closing=true;shutdownVisionWorker();await scheduler.close();loopMonitor.stop();idemJournal.flush();clearInterval(followUpTimer);clearInterval(enoentSweepTimer);approvalController.abort();closeAllDaemonSessions();await shutdownBlenderCoPilotDaemon().catch(()=>{});closeAllAmbientWatchers();await closePtcIsolatePool().catch(()=>{});for(const job of liveNativeJobs())job.controller.abort();publish('bridge_closed',{summary:'Bridge closed; pending reports and checkpoints remain available on restart'});listeners.clear();await Promise.all([...nativeProcesses].map(stop=>stop()));await Promise.all([...nativeJobs.values()].map(job=>job.finished));if(harnessPromise)await (await harnessPromise)?.close();for(const t of tasks.values())await t.stop?.();await Promise.all([...active].map(m=>m.close()));if(server.listening){const closed=new Promise(resolve=>server.close(resolve));server.closeAllConnections();await closed;}await Promise.all([...economizerByRoot.values()].map(e=>e.flush().catch(()=>{})));await flushAllEnoentAuditEntries().catch(()=>{});await auditTail;await followUpTail.catch(()=>{});await nativeJobTail.catch(()=>{});await checkpointTail.catch(()=>{});await registryTail.catch(()=>{});}
   };
   return bridge;
 }

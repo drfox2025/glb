@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gemini Local Bridge (GLB v0.0.2) — Zero-Prerequisite macOS / Linux 1-Liner Bootstrap
+# Gemini Local Bridge (GLB v0.0.3) — Zero-Prerequisite macOS / Linux 1-Liner Bootstrap
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/drfox2025/glb/main/scripts/bootstrap.sh | bash
 
@@ -8,7 +8,7 @@ set -euo pipefail
 REPO_URL="${GLB_REPO_URL:-https://github.com/drfox2025/glb.git}"
 INSTALL_DIR="${GLB_INSTALL_DIR:-$HOME/gemini-local-bridge}"
 
-echo "[GLB v0.0.2] Bootstrapping Gemini Local Bridge into ${INSTALL_DIR} ..."
+echo "[GLB v0.0.3] Bootstrapping Gemini Local Bridge into ${INSTALL_DIR} ..."
 
 if ! command -v git >/dev/null 2>&1; then
   echo "[GLB] Error: git is required. Install git via apt/dnf/brew and re-run." >&2

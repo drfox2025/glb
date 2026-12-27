@@ -5,7 +5,7 @@ import { checkPolyglotSyntax, validateContentSyntax } from './ide-syntax.mjs';
 import { verifyStructuralIntegrity, extractStructuredSymbols, analyzeCodeGraph, localCodeSearch, extractLocalFileOutline, readSymbol } from './ide-code-graph.mjs';
 import { manageSnapshots, runGitOps } from './ide-git-snapshots.mjs';
 import { closeAllDaemonSessions, manageDaemonSession, buildContextPack } from './ide-daemon.mjs';
-import { buildSubagentPrompt, getHarnessSkillRoots, manageHarnessSkills, clearSessionSkills, getSessionSkillSnapshot, resolveNativeAgentBinary, prewarmSubagentPool, getSubagentPoolStatus, resetSubagentPoolState, runAgentBrowser, runSubagent, compressToolObservation, compressExecObservation, compactExecOutput } from './ide-subagents.mjs';
+import { buildSubagentPrompt, getHarnessSkillRoots, manageHarnessSkills, clearSessionSkills, getSessionSkillSnapshot, modulateSessionSkills, resolveNativeAgentBinary, prewarmSubagentPool, getSubagentPoolStatus, resetSubagentPoolState, runAgentBrowser, runSubagent, compressToolObservation, compressExecObservation, compactExecOutput } from './ide-subagents.mjs';
 import { resolveSkylosRuntime, runSkylosVerify, runSkylosAudit } from './ide-skylos.mjs';
 
 export {
@@ -27,6 +27,7 @@ export {
   manageHarnessSkills,
   clearSessionSkills,
   getSessionSkillSnapshot,
+  modulateSessionSkills,
   resolveNativeAgentBinary,
   prewarmSubagentPool,
   getSubagentPoolStatus,

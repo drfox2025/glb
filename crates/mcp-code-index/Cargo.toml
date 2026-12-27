@@ -1,0 +1,12 @@
+[package]
+name = "mcp-code-index"
+version = "1.4.0"
+edition = "2021"
+description = "Zero-dependency Win32 Incremental Polyglot Symbol Table, Inverted Okapi BM25 Code Search & PageRank Repo-Map Daemon for Computer MCP"
+license = "Apache-2.0"
+
+[[bin]]
+name = "mcp-code-index"
+path = "src/main.rs"
+
+[dependencies]

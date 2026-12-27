@@ -158,10 +158,13 @@ export function createEpisodeHarvester({ recordFixFn, onFixHarvested, ttlMs = 10
     openIssues.delete(sid);
     const solution = [files.length ? `Updated ${files.slice(0, 3).join(', ')}` : '', exe ? `verified via ${exe}${exeArgs ? ' ' + exeArgs : ''}`.slice(0, 140) : ''].filter(Boolean).join(' and ');
     if (!solution) return null;
-    const tags = ['auto-harvested', workspace, ...(exe ? [path.basename(exe).replace(/\.exe$/i, '').toLowerCase()] : []), sameFileFixed ? 'surgical-edit' : 'exec-recovery'];
-    const res = await recordFixFn({ root, errorSignature: issue.sig, rootCause: `Observed failure during ${workspace} task: ${issue.rawErr}`, solution, tags, workspace }).catch(() => null);
-    if (res?.ok && typeof onFixHarvested === 'function') onFixHarvested(root, res);
-    return res?.ok ? { id: res.id, deduplicated: res.deduplicated, errorSignature: issue.sig } : null;
+    const isConfounded = files.length > 1 || Boolean(issue.exe && !execVerified) || Boolean(issue.exeArgs && exeArgs && issue.exeArgs !== exeArgs && !sameFileFixed);
+    const verdict = isConfounded ? 'confounded' : 'isolated';
+    const fixState = verdict === 'isolated' ? 'approved' : 'candidate';
+    const tags = ['auto-harvested', workspace, verdict, ...(exe ? [path.basename(exe).replace(/\.exe$/i, '').toLowerCase()] : []), sameFileFixed ? 'surgical-edit' : 'exec-recovery'];
+    const res = await recordFixFn({ root, errorSignature: issue.sig, rootCause: `Observed failure during ${workspace} task: ${issue.rawErr}`, solution, tags, workspace, state: fixState }).catch(() => null);
+    if (res?.ok && verdict === 'isolated' && typeof onFixHarvested === 'function') onFixHarvested(root, res);
+    return res?.ok ? { id: res.id, deduplicated: res.deduplicated, errorSignature: issue.sig, verdict, state: fixState } : null;
   };
   return { observeCall, _openIssues: openIssues };
 }

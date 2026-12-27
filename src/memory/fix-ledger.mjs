@@ -407,24 +407,108 @@ export async function searchFixLedger(query, { root = defaultRoot, limit = 5, in
     .slice(0, maxRows);
 }
 
-export async function suggestFixesForFailure({ stderr = '', stdout = '', diagnostics = '', root = defaultRoot, workspace = '', limit = 2 } = {}) {
-  const combined = `${stderr}\n${diagnostics}\n${stdout.slice(-600)}`.trim();
-  if (!combined) return [];
-  const errorLines = combined
+const FAILURE_STOPWORDS = new Set([
+  'the', 'and', 'for', 'not', 'with', 'from', 'that', 'this', 'into', 'when', 'while',
+  'does', 'did', 'has', 'have', 'had', 'are', 'was', 'were', 'been', 'being', 'can', 'cannot',
+  'could', 'should', 'would', 'will', 'may', 'might', 'must', 'error', 'errors', 'failed',
+  'failure', 'failing', 'exception', 'invalid', 'missing', 'unexpected', 'undefined', 'null',
+  'true', 'false', 'defined', 'expected', 'actual', 'got', 'provide', 'export', 'named',
+  'requested', 'module', 'modules', 'internal', 'node', 'python', 'test', 'tests', 'suite',
+  'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo', 'duration', 'duration_ms', 'file',
+  'files', 'path', 'line', 'column', 'function', 'object', 'string', 'number', 'boolean',
+  'array', 'async', 'await', 'return', 'const', 'let', 'var', 'import', 'default', 'workspace',
+  'mcp', 'task', 'observed', 'during', 'updated', 'verified', 'via', 'local', 'endpoint',
+  'polling', 'worker', 'mjs', 'cjs', 'jsx', 'tsx', 'users', 'administrator', 'appdata', 'temp',
+  'throw', 'new', 'syntaxerror', 'referenceerror', 'typeerror', 'assertionerror', 'rangeerror', 'urierror'
+]);
+
+function stripRunnerBoilerplate(rawText = '') {
+  return String(rawText || '')
     .split(/\r?\n/)
-    .filter((l) => /error|exception|failed|denied|timeout|winerror|enoent|eaddrinuse|oom|outofmemory|violated|exceeds/i.test(l))
+    .map((l) => l.trim())
+    .filter((l) => (
+      l &&
+      !/^(?:[ℹ✖✔]\s*(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|failing tests:|test at\s+|'test failed'|at\s+\S|node:internal\/)/i.test(l)
+    ))
+    .join('\n');
+}
+
+function extractFailureClassToken(rawText = '') {
+  const m = String(rawText || '').match(
+    /\b(SyntaxError|ReferenceError|TypeError|AssertionError|RangeError|URIError|FileNotFoundError|PermissionError|TimeoutError|ImportError|ModuleNotFoundError|ValueError|KeyError|ENOENT|EACCES|EPERM|ECONNREFUSED|EADDRINUSE|ETIMEDOUT|CUDA out of memory|OutOfMemoryError)\b/i
+  );
+  if (!m) return '';
+  const low = m[1].toLowerCase();
+  return low.includes('memory') ? 'oom' : low;
+}
+
+function extractSpecificErrorTokens(rawText = '') {
+  const cleaned = stripRunnerBoilerplate(rawText)
+    .replace(/[A-Za-z]:\\[^\s"'):]+/g, ' ')
+    .replace(/file:\/\/\/[^\s"'):]+/gi, ' ')
+    .toLowerCase();
+  const out = new Set();
+  for (const tok of cleaned.split(/[^a-z0-9_#-]+/)) {
+    if (!tok || tok.length < 3 || FAILURE_STOPWORDS.has(tok)) continue;
+    if (/^\d+$/.test(tok) && tok.length < 4) continue;
+    out.add(tok);
+  }
+  return out;
+}
+
+export function scoreFailureFixMatch(failureText = '', entry = {}) {
+  if (!entry || (entry.state && entry.state !== 'approved')) return 0;
+  const failClass = extractFailureClassToken(failureText);
+  const sigClass = extractFailureClassToken(entry.errorSignature || '');
+  if (failClass && sigClass && failClass !== sigClass) return 0;
+
+  const failTokens = extractSpecificErrorTokens(failureText);
+  const sigCoreTokens = extractSpecificErrorTokens(entry.errorSignature || '');
+  if (!failTokens.size || !sigCoreTokens.size) return 0;
+
+  const sigAllTokens = extractSpecificErrorTokens(`${entry.errorSignature || ''} ${(entry.tags || []).join(' ')}`);
+  const matchedCore = [...sigCoreTokens].filter((t) => failTokens.has(t));
+  const matchedAll = [...sigAllTokens].filter((t) => failTokens.has(t));
+  const hasSpecificId = matchedCore.some(
+    (t) => t.length >= 7 && (/[0-9_#]/.test(t) || !/^(?:timeout|network|process|command|connect|request|handler|service|runtime|version|browser|session)$/.test(t))
+  );
+  if (matchedCore.length < 2 && !(matchedCore.length === 1 && (sigCoreTokens.size === 1 || hasSpecificId))) {
+    return 0;
+  }
+  const denom = Math.max(1, Math.min(sigCoreTokens.size, failTokens.size, 4));
+  const lexicalRatio = Math.min(1, matchedCore.length / denom);
+  const classBonus = (failClass && failClass === sigClass) ? 0.28 : (hasSpecificId ? 0.28 : 0.14);
+  const tagBonus = Math.min(0.08, Math.max(0, matchedAll.length - matchedCore.length) * 0.04);
+  return Number(Math.min(1, lexicalRatio * 0.72 + classBonus + tagBonus).toFixed(3));
+}
+
+export async function suggestFixesForFailure({ stderr = '', stdout = '', diagnostics = '', root = defaultRoot, workspace = '', limit = 2, minConfidence = 0.75 } = {}) {
+  const combinedRaw = `${stderr}\n${diagnostics}\n${stdout.slice(-600)}`.trim();
+  if (!combinedRaw) return [];
+  const cleaned = stripRunnerBoilerplate(combinedRaw);
+  if (!cleaned) return [];
+  const errorLines = cleaned
+    .split(/\r?\n/)
+    .filter((l) => /error|exception|failed|denied|timeout|winerror|enoent|econnrefused|eaddrinuse|oom|outofmemory|violated|exceeds|mismatch/i.test(l))
     .slice(-4)
     .join(' ');
-  const query = (errorLines || combined.slice(-300)).slice(0, 420);
-  const rawHits = await searchFixLedger(query, { root, limit: Math.max(limit * 3, 6) });
-  if (!workspace || !rawHits.length) return rawHits.slice(0, limit);
-  const wsNorm = String(workspace).trim().toLowerCase();
-  const sameWs = rawHits.filter((e) => {
-    const ews = String(e.workspace || '').toLowerCase();
-    const eList = Array.isArray(e.workspaces) ? e.workspaces.map((w) => String(w).toLowerCase()) : [];
-    return ews === wsNorm || eList.includes(wsNorm);
-  });
-  return (sameWs.length ? sameWs : rawHits).slice(0, limit);
+  const query = (errorLines || cleaned.slice(-300)).slice(0, 420);
+  const rawHits = await searchFixLedger(query, { root, limit: Math.max(limit * 4, 10) });
+  if (!rawHits.length) return [];
+  const wsNorm = String(workspace || '').trim().toLowerCase();
+  const vetted = rawHits
+    .map((e) => {
+      const confidence = scoreFailureFixMatch(errorLines || cleaned, e);
+      const ews = String(e.workspace || '').toLowerCase();
+      const eList = Array.isArray(e.workspaces) ? e.workspaces.map((w) => String(w).toLowerCase()) : [];
+      const sameWs = Boolean(wsNorm && (ews === wsNorm || eList.includes(wsNorm)));
+      return { ...e, confidence, _sameWs: sameWs };
+    })
+    .filter((e) => (e.state || 'approved') === 'approved' && e.confidence >= minConfidence)
+    .sort((a, b) => Number(b._sameWs) - Number(a._sameWs) || b.confidence - a.confidence || (b.score || 0) - (a.score || 0))
+    .slice(0, limit)
+    .map(({ _sameWs, ...rest }) => rest);
+  return vetted;
 }
 
 export async function getFixLedgerStats({ root = defaultRoot } = {}) {

@@ -698,7 +698,10 @@ export async function enforceWorkspaceJevGate({
   vaultDir = BOOT_VAULT_DIR,
   jevDir = BOOT_JEV_DIR,
   pythonBin = 'python',
-  allowTestOrigin = false
+  allowTestOrigin = false,
+  totalBudgetMs = null,
+  perFileTimeoutMs = 190000,
+  concurrency = 2
 } = {}) {
   const uniqueRel = [...new Set((touchedFiles || []).filter(f => typeof f === 'string' && f.trim()))];
   const gatedTargets = [];
@@ -720,6 +723,8 @@ export async function enforceWorkspaceJevGate({
     return {
       required: false,
       verified: true,
+      pending: false,
+      deferredFiles: [],
       checkedFiles: [],
       verifiedFiles: [],
       failedFiles: [],
@@ -728,41 +733,109 @@ export async function enforceWorkspaceJevGate({
     };
   }
 
-  const entries = [];
-  const verifiedFiles = [];
-  const failedFiles = [];
-  const blockingIssues = [];
-  let kid = null;
+  const deadlineAt = (Number.isFinite(Number(totalBudgetMs)) && Number(totalBudgetMs) > 0)
+    ? Date.now() + Math.max(1000, Number(totalBudgetMs))
+    : null;
 
-  for (const item of gatedTargets) {
+  // Phase 1: Fast local Ed25519 + live SHA-256 verification for all targets (zero network for already-verified hashes)
+  const resultsByIdx = new Array(gatedTargets.length);
+  const pendingBrokerIndices = [];
+  for (let i = 0; i < gatedTargets.length; i++) {
+    const item = gatedTargets[i];
     const evidencePaths = item.kind === 'writing'
       ? discoverEvidencePathsForWriting(item.absPath, root)
       : [];
-
-    let check = verifyJevTarget(item.absPath, {
+    const check = verifyJevTarget(item.absPath, {
       vaultDir,
       preset: item.preset,
       evidencePaths,
       allowTestOrigin
     });
-
     if (!check.verified && autoAttest && check.status !== 'TAMPERED_ATTESTATION' && check.status !== 'BROKEN_HASH_CHAIN') {
-      check = await attestTargetViaBroker(item.absPath, {
-        preset: item.preset,
-        evidencePaths,
-        notaryUrl,
-        vaultDir,
-        jevDir,
-        pythonBin,
-        allowTestOrigin
-      });
+      pendingBrokerIndices.push({ idx: i, item, evidencePaths });
+    } else {
+      resultsByIdx[i] = { item, check: { ...check, cachedVerified: Boolean(check.verified) } };
     }
+  }
 
+  // Phase 2: Bounded-concurrency, budget-guarded broker attestation for unverified targets
+  if (pendingBrokerIndices.length > 0) {
+    const workerCount = Math.max(1, Math.min(4, Number(concurrency) || 2, pendingBrokerIndices.length));
+    let cursor = 0;
+    const runWorker = async () => {
+      while (true) {
+        const nextPos = cursor++;
+        if (nextPos >= pendingBrokerIndices.length) break;
+        const { idx, item, evidencePaths } = pendingBrokerIndices[nextPos];
+        if (deadlineAt && Date.now() >= deadlineAt - 250) {
+          resultsByIdx[idx] = {
+            item,
+            deferred: true,
+            check: {
+              verified: false,
+              pending: true,
+              status: 'JEV_GATE_DEFERRED_BUDGET',
+              reason: `Deferred Jev attestation for ${item.relPath}: batch gate budget (${totalBudgetMs}ms) exhausted`
+            }
+          };
+          continue;
+        }
+        const effectiveTimeoutMs = deadlineAt
+          ? Math.max(250, Math.min(perFileTimeoutMs, deadlineAt - Date.now()))
+          : perFileTimeoutMs;
+        const check = await attestTargetViaBroker(item.absPath, {
+          preset: item.preset,
+          evidencePaths,
+          notaryUrl,
+          vaultDir,
+          jevDir,
+          pythonBin,
+          allowTestOrigin,
+          timeoutMs: effectiveTimeoutMs
+        });
+        const timedOutUnderBudget = Boolean(
+          deadlineAt &&
+          !check.verified &&
+          check.status === 'BROKER_ATTEST_ERROR' &&
+          (/timed out|abort/i.test(String(check.reason || '')) || Date.now() >= deadlineAt - 250)
+        );
+        if (timedOutUnderBudget) {
+          resultsByIdx[idx] = {
+            item,
+            deferred: true,
+            check: {
+              ...check,
+              verified: false,
+              pending: true,
+              status: 'JEV_GATE_DEFERRED_BUDGET',
+              reason: `Deferred Jev attestation for ${item.relPath}: broker exceeded batch budget (${totalBudgetMs}ms)`
+            }
+          };
+        } else {
+          resultsByIdx[idx] = { item, deferred: false, check };
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  }
+
+  const entries = [];
+  const verifiedFiles = [];
+  const failedFiles = [];
+  const deferredFiles = [];
+  const blockingIssues = [];
+  let kid = null;
+
+  for (const row of resultsByIdx) {
+    if (!row) continue;
+    const { item, deferred, check } = row;
     if (check.kid) kid = check.kid;
     entries.push({ path: item.relPath, kind: item.kind, preset: item.preset, ...check });
 
     if (check.verified) {
       verifiedFiles.push(item.relPath);
+    } else if (deferred) {
+      deferredFiles.push(item.relPath);
     } else {
       failedFiles.push(item.relPath);
       const detail = Array.isArray(check.findings) && check.findings.length
@@ -774,7 +847,9 @@ export async function enforceWorkspaceJevGate({
 
   return {
     required: true,
-    verified: failedFiles.length === 0,
+    verified: failedFiles.length === 0 && deferredFiles.length === 0,
+    pending: deferredFiles.length > 0,
+    deferredFiles,
     kid,
     checkedFiles: gatedTargets.map(g => g.relPath),
     verifiedFiles,

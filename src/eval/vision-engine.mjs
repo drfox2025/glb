@@ -386,7 +386,13 @@ export async function getQuickImageTelemetry(absPath, { relPath = '', stat = nul
 }
 
 export async function renderPrecisionImageView(opts) {
-  return callVisionWorker({ cmd: 'render_view', ...opts }, { timeoutMs: opts?.timeoutMs || 22000 });
+  const defaultTimeout = opts?.viewMode === 'contact_sheet'
+    ? Number(process.env.BRIDGE_VISION_CONTACT_SHEET_TIMEOUT_MS || 45000)
+    : Number(process.env.BRIDGE_VISION_RENDER_TIMEOUT_MS || 28000);
+  const timeoutMs = Number.isFinite(Number(opts?.timeoutMs)) && Number(opts.timeoutMs) > 0
+    ? Number(opts.timeoutMs)
+    : defaultTimeout;
+  return callVisionWorker({ cmd: 'render_view', ...opts }, { timeoutMs });
 }
 
 // ---------------------------------------------------------------------------

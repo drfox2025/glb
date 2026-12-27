@@ -1,0 +1,12 @@
+[package]
+name = "mcp-runner"
+version = "1.4.0"
+edition = "2021"
+description = "Native Win32 Supervisor & Launcher for Computer MCP / Gemini Local Bridge"
+license = "Apache-2.0"
+
+[[bin]]
+name = "ComputerMCP"
+path = "src/main.rs"
+
+[dependencies]

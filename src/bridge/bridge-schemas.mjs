@@ -5,9 +5,9 @@ import { compactToolDescription, stripEconomizerCloudFooter } from '../memory/to
 import { resolveNativeAgentBinary } from '../ide/ide-subagents.mjs';
 
 export const text=value=>({content:[{type:'text',text:typeof value==='string'?value:JSON.stringify(value)}]});
-export const browserLoopInstructions=`CONTINUOUS AUTONOMOUS EXECUTION: Work continuously from start to finish in a single turn using batch_action and read_files until the task is 100% completed and verified. Do NOT stop mid-task to ask the user to proceed; only pause to ask the user when a critical, irreversible architectural or destructive decision requires human judgment. SMART-PLANNER FIRST: Always load the smart-planner skill in Turn 1 whenever working with Computer MCP to prevent wasteful skill activations. LONG-TASK SCHEDULER: For multi-minute/multi-hour jobs or deferred check-ins, call task_scheduler or batch_action.scheduler (modes: once, interval, native_job, file_ready, http_ready, probe_exec) so Auto-Pilot wakes/reopens the Gemini tab, attaches real @ MCP card(s), and injects your continuation prompt with 2-phase lease idempotency. JEV NOTARY GATE: Coding and evidence-based writing files are cryptographically verified via out-of-process Jev Notary (Ed25519 + live SHA-256); never fabricate Jev reports.`;
+export const browserLoopInstructions=`CONTINUOUS AUTONOMOUS EXECUTION: Work end-to-end via batch_action and read_files without asking 'proceed'; pause only for irreversible human decisions. Load smart-planner in Turn 1, use task_scheduler for deferred wakes, and verify code/evidence via Jev Notary (Ed25519 + SHA-256).`;
 export const budgetInstructions=`BATCHING EFFICIENCY: Combine searches, multi-file reads, edits, dsh_exec tests, checkpoint, and follow_up into batch_action calls so complex workflows finish continuously in minimal round-trips.`;
-export const agentInstructions=`Preserve structure, unrelated comments, and #fff/#000 buttons. Use the current workspace unless switching projects; discover with code_search/code_def when needed. Read TASK_PLAN.md alongside relevant files with read_files, and combine plan updates, file writes and tests with batch_action. Prefer line slices and surgical edits. run_command uses Linux Docker; network requires separate approval. dsh_exec uses the host without Docker isolation. DEFAULT SOUND ENGINEER: For audio mastering, loudness normalization, silence/breath control, EQ/compression, or applying Audio Studio .md/.json review edits, use Audacity 3.7.7 CLI via dsh_exec (executable: "audacity-cli", subcommands: probe, analyze, master, apply-review, macro) by default before ad-hoc scripts. ECOSYSTEM TOOLKIT v8.0 (via dsh_exec): For Windows PC control (printers, print queues, large file copy/move/Taildrop/HTTP download, disk/temp cleanup, startup audit, power plans, services, scheduled tasks, registry, OCR, and desktop UI), invoke executable: "wincli" (run args:["help"] to inspect all 60 commands). Prefer "agent-desktop" (headless accessibility refs, zero focus stealing) before wincli.mjs coordinate clicks; use "agent-browser" for compact @e1 web flows and "chrome-devtools" for live console/network/source-map debugging; use "sg"/"ast-grep" for structural AST search/refactor; use "rtk" to compress noisy git/test/build stdout (60-90% fewer tokens); use "egress-proxy" for default-deny phantom-token network isolation; run "ecosystem-cli" with args:["doctor"] to inspect tool readiness or manage provenance/recipes; use "mcp-hq" (args:["status"|"issues"|"search"|"locate"|"conn"|"logs"|"audit"]) for instant HQ multi-node/project triage instead of blind searching. Use background jobs for long operations and retain job IDs across reconnects. REVERSE-CONTACT CONTRACT: Read FOLLOW_UP_REQUIRED. Report progress with nextStep; nextReportInMs reserves reasoning time up to 24 hours. Reminders are advisory unless the owner selects strict policy. Poll jobs until terminal, then report completed with verification, or blocked/cancelled with a reason, and tell the user. Save compact goal/summary/nextStep/verification checkpoints via task_checkpoint before context compaction or handoff.\n\n${browserLoopInstructions}`;
+export const agentInstructions=`Preserve structure, comments, and #fff/#000 contrast. Read TASK_PLAN.md + slices via read_files; batch edits, dsh_exec host tests, checkpoint, and follow_up in batch_action (run_command uses Linux Docker). Activate domain skills on demand via harness_skills for audio/OS/ecosystem CLIs. Honor FOLLOW_UP_REQUIRED until terminal completion and save task_checkpoint before handoff.\n\n${browserLoopInstructions}`;
 export const describeTool=(description,toolName='')=>compactToolDescription(description,toolName);
 export const stripCloudFooter=description=>stripEconomizerCloudFooter(description);
 export const tool=(name,description,properties,required=[],annotations={})=>({name,description:describeTool(description,name),inputSchema:{type:'object',properties,required,additionalProperties:false},annotations});
@@ -176,9 +176,23 @@ export const resolveExecutable=value=>{
   return value;
 };
 export const blockedHostBinaries=new Set(['cmd.exe','powershell.exe','pwsh.exe','reg.exe','rundll32.exe','mshta.exe','wscript.exe','cscript.exe','certutil.exe','bitsadmin.exe','wmic.exe','schtasks.exe','sc.exe','net.exe','net1.exe','regsvr32.exe','msiexec.exe']);
-export function assertAllowedHostExecutable(rawExec,resolvedExec,targetRoot,workspacesMap={}){
+export function isLocalBlenderThermalBlocked({rawExec='',resolvedExec='',execArgs=null,hostname=os.hostname(),env=process.env}={}){
+  const guardedHosts=String(env?.MCP_THERMAL_GUARD_HOSTS||'').split(',').map(s=>s.trim().toUpperCase()).filter(Boolean);
+  const hostUpper=String(hostname||'').trim().toUpperCase();
+  const isGuarded=['1','true','yes'].includes(String(env?.MCP_THERMAL_GUARD_LOCAL_BLENDER||'').trim().toLowerCase())||(hostUpper&&guardedHosts.includes(hostUpper));
+  if(!isGuarded)return false;
+  if(['1','true','yes'].includes(String(env?.MCP_ALLOW_LOCAL_BLENDER||'').trim().toLowerCase()))return false;
+  const rawLower=String(rawExec||'').trim().toLowerCase();
+  const baseLower=path.basename(String(resolvedExec||'')).toLowerCase();
+  const isBlender=rawLower==='blender'||baseLower==='blender'||baseLower==='blender.exe';
+  if(!isBlender)return false;
+  if(Array.isArray(execArgs)&&execArgs.length>0&&execArgs.every(a=>['--version','-v','--help','-h'].includes(String(a).trim())))return false;
+  return true;
+}
+export function assertAllowedHostExecutable(rawExec,resolvedExec,targetRoot,workspacesMap={},execArgs=null){
   const baseName=path.basename(resolvedExec).toLowerCase();
   if(blockedHostBinaries.has(baseName))throw Error('Blocked system shell/utility in dsh_exec: '+baseName);
+  if(isLocalBlenderThermalBlocked({rawExec,resolvedExec,execArgs}))throw Error('Local Blender execution is blocked on this thermal-guarded host (CPU 100C shutdown guard). Route Blender/3D workloads to a dedicated GPU peer node, or set MCP_ALLOW_LOCAL_BLENDER=1 to override.');
   const normExec=resolvedExec.toLowerCase();
   const trustedPaths=[...Object.values(hostExecutables),defaultCodexExecutable,defaultAgyExecutable,process.execPath].filter(v=>typeof v==='string'&&v).map(v=>v.toLowerCase());
   if(Object.hasOwn(hostExecutables,rawExec)||trustedPaths.includes(normExec))return;
@@ -246,7 +260,7 @@ export const tools=[
   tool('snapshot_manager','List, create, diff, restore, promote, or run Time-Machine timeline/undo/trash operations on workspace snapshots.',{action:{type:'string',enum:['list','create','diff','restore','promote','timeline','undo','trash_list','trash_restore']},snapshotId:str,conversationId:str,account:str,mode:{type:'string',enum:['conversation_safe','full_workspace']},force:{type:'boolean'},paths:{type:'array',items:str,minItems:1,maxItems:64},workspace:workspaceSchema},[],writeAnno),
   tool('git_ops','Run shell-free, read-only Git diagnostics (status, diff, log, blame) on the workspace.',{action:{type:'string',enum:['status','diff','log','blame']},path:str,paths:{type:'array',items:str,minItems:1,maxItems:64},ref:str,staged:{type:'boolean'},limit:{type:'integer',minimum:1,maximum:200},context_lines:{type:'integer',minimum:0,maximum:20},start_line:{type:'integer',minimum:1},end_line:{type:'integer',minimum:1},max_chars:{type:'integer',minimum:256,maximum:64000},workspace:workspaceSchema},[],readAnno),
   tool('verify_artifact','Verify workspace HTML/GLB/PNG/JPG/WEBP/SVG/Windows EXE builds and run commercial visual evaluation (>=92/100 when commercialGate:true). Returns structured checks, diagnostics, visualEvaluation and ok; failures set isError. HTML/PNG render in headless Chromium by default. GLB rendering requires renderPath to a local viewer that loads the asset and sets window.__bridgeVerification={ok:true} after its render assertions.',{path:str,workspace:workspaceSchema,minBytes:{type:'integer',minimum:1,maximum:2147483648},render:{type:'boolean'},renderPath:str,commercialGate:{type:'boolean'},visualCategory:{type:'string',enum:['auto','interface','photo','design']},smoke:{type:'boolean'},args:{type:'array',items:str,maxItems:256},timeoutMs:{type:'integer',minimum:1,maximum:30000},bundledData:{type:'array',items:str,maxItems:64}},['path'],{...cmdAnno,openWorldHint:true}),
-  tool('native_job_status','Recover native background job metadata, or the bounded final output of one job. Pass waitMs (up to 30000) to long-poll until completion instead of repeated polling turns. Running jobs survive HTTP disconnects; interrupted jobs are never automatically rerun.',{jobId:str,workspace:workspaceSchema,waitMs:{type:'integer',minimum:0,maximum:30000}},[],readAnno),
+  tool('native_job_status','Recover native background job metadata, or the bounded final output of one or more jobs (jobId or jobIds). Defaults to a server-side long-poll when waitMs is omitted (pass waitMs: 0 for instant peek, or up to 45000 ms). Running jobs survive HTTP disconnects; interrupted jobs are never automatically rerun.',{jobId:str,jobIds:{type:'array',items:str,minItems:1,maxItems:16},waitAll:{type:'boolean'},workspace:workspaceSchema,waitMs:{type:'integer',minimum:0,maximum:45000}},[],readAnno),
   tool('native_job_cancel','Cancel a native background job and terminate its process tree.',{jobId:str,workspace:workspaceSchema},['jobId'],cmdAnno),
   tool('list_workspaces','List all registered project folders and active workspaces. Returns project names, paths, active status, and primary root.',{workspace:workspaceSchema},[],readAnno),
   tool('workspace_bootstrap','Bootstrap a new or resumed Cloud Gemini session in ONE read-only call: returns active workspace status, project memory brief, latest task_checkpoint, current TASK_PLAN.md, and the 2-Call Super-Turn Protocol.',{workspace:workspaceSchema,actor:str,compact:{type:'boolean'},context_pack:str,query:str,recoverKey:str,tokenBudget:{type:'integer',minimum:200,maximum:32000}},[],readAnno),
@@ -291,6 +305,23 @@ export const tools=[
         cwd:str,
         waitMs:{type:'integer',minimum:30,maximum:42000},
         idleTimeoutMs:{type:'integer',minimum:100,maximum:3600000}
+      }
+    },
+    blender_copilot:{
+      type:'object',
+      properties:{
+        action:{type:'string',enum:['step','audit','ping','reset_scene','watch_once','shutdown']},
+        code:str,
+        inputPath:str,
+        autoHeal:{type:'boolean'},
+        snapToGround:{type:'boolean'},
+        rollbackOnException:{type:'boolean'},
+        rollbackOnCriticalDefect:{type:'boolean'},
+        exportGlbPath:str,
+        contactSheetPath:str,
+        outDir:str,
+        factoryStartup:{type:'boolean'},
+        timeoutMs:{type:'integer',minimum:500,maximum:120000}
       }
     },
     ambient_delta:{type:'boolean'},

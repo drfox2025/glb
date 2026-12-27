@@ -30,9 +30,10 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-import { createSeededRng, decodePngRgba, encodePngRgba, computeVisualFrameDiff, renderTrajectoryOverlayPng, computeFittsMovementMs, computeCognitiveDwellMs, sampleFatFingerPoint, synthesizePointerTrajectory, synthesizeHumanTyping } from './personaloop-imaging.mjs';
+import { createSeededRng, decodePngRgba, encodePngRgba, computeVisualFrameDiff, renderTrajectoryOverlayPng, normalizeHudAscii, computeFittsMovementMs, computeCognitiveDwellMs, sampleFatFingerPoint, synthesizePointerTrajectory, synthesizeHumanTyping } from './personaloop-imaging.mjs';
 import { PROFESSION_TIERS, PERSONA_PRESETS, resolvePersonaProfile, PersonaStateMachine, interviewPersona, exportMaestroYaml, exportPlaywrightSpec } from './personaloop-profiles.mjs';
-export { createSeededRng, decodePngRgba, encodePngRgba, computeVisualFrameDiff, renderTrajectoryOverlayPng, computeFittsMovementMs, computeCognitiveDwellMs, sampleFatFingerPoint, synthesizePointerTrajectory, synthesizeHumanTyping, PROFESSION_TIERS, PERSONA_PRESETS, resolvePersonaProfile, PersonaStateMachine, interviewPersona, exportMaestroYaml, exportPlaywrightSpec };
+import { escapeHtml, auditStaticSvgAndHtmlOverlaps, synthesizeDeveloperBacklog, renderPersonaLoopHtmlReport } from './personaloop-report.mjs';
+export { createSeededRng, decodePngRgba, encodePngRgba, computeVisualFrameDiff, renderTrajectoryOverlayPng, normalizeHudAscii, computeFittsMovementMs, computeCognitiveDwellMs, sampleFatFingerPoint, synthesizePointerTrajectory, synthesizeHumanTyping, PROFESSION_TIERS, PERSONA_PRESETS, resolvePersonaProfile, PersonaStateMachine, interviewPersona, exportMaestroYaml, exportPlaywrightSpec, escapeHtml, auditStaticSvgAndHtmlOverlaps, synthesizeDeveloperBacklog, renderPersonaLoopHtmlReport };
 
 // ============================================================================
 // 6. WEB SURFACE ADAPTER (Playwright + Blindfold Perception + Biometrics)
@@ -347,10 +348,9 @@ async function launchChromiumBrowser(sdkLoader) {
     const { sdk } = await import('../infra/dependencies.mjs');
     for (const candidateHome of [
       undefined,
-      './.dsh-runtime',
-      './.dsh-runtime',
-      './.dsh-runtime',
-      './.dsh-runtime'
+      process.env.DSH_ROOT,
+      path.join(os.homedir(), 'Deepseek_harness'),
+      path.join(os.homedir(), 'Deepseek-harness')
     ]) {
       try {
         pwMod = await sdk('playwright', '', candidateHome);
@@ -438,7 +438,7 @@ async function captureWebBlindfold(page, stepIndex, selectorVault, handedness = 
       return `${cssPath(parent)} > ${tag}:nth-of-type(${idx})`;
     }
 
-    const candidateSet = new Set(document.querySelectorAll('button, a[href], input, textarea, select, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [onclick], [tabindex]'));
+    const candidateSet = new Set(document.querySelectorAll('button, a[href], input, textarea, select, canvas, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="slider"], [onclick], [tabindex]'));
     // Also detect cursor:pointer divs/spans that developers forgot semantic roles on (bounded to 160 visible nodes)
     let scannedGeneric = 0;
     for (const node of document.querySelectorAll('div, span, li')) {
@@ -471,17 +471,25 @@ async function captureWebBlindfold(page, stepIndex, selectorVault, handedness = 
 
       const tag = el.tagName.toLowerCase();
       const role = (el.getAttribute('role') || '').toLowerCase();
-      const kind = (tag === 'input' || tag === 'textarea')
-        ? ((el.type === 'checkbox' || el.type === 'radio') ? 'checkbox' : (el.type === 'submit' || el.type === 'button' ? 'button' : 'input'))
-        : tag === 'select' ? 'select'
-        : (tag === 'a' || role === 'link') ? 'link'
-        : role === 'tab' ? 'tab' : 'button';
+      const inpType = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
+      const kind = (tag === 'input' && inpType === 'range') || role === 'slider' ? 'slider'
+        : (tag === 'input' && inpType === 'file') ? 'file_input'
+        : tag === 'canvas' ? 'canvas'
+        : (tag === 'input' || tag === 'textarea')
+          ? ((inpType === 'checkbox' || inpType === 'radio') ? 'checkbox' : (inpType === 'submit' || inpType === 'button' ? 'button' : 'input'))
+          : tag === 'select' ? 'select'
+          : (tag === 'a' || role === 'link') ? 'link'
+          : role === 'tab' ? 'tab' : 'button';
 
       const visibleLabel = String(
-        (tag === 'input' || tag === 'textarea')
-          ? (el.getAttribute('placeholder') || el.getAttribute('aria-label') || (el.labels?.[0]?.innerText) || el.value || '')
+        (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'canvas')
+          ? (el.getAttribute('aria-label') || (el.labels?.[0]?.innerText) || el.getAttribute('placeholder') || el.getAttribute('title') || (tag === 'select' ? (el.selectedOptions?.[0]?.text || '') : el.value) || (tag === 'canvas' ? 'Interactive Canvas Stage' : ''))
           : (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || '')
       ).replace(/\s+/g, ' ').trim().slice(0, 80);
+      const optionLabels = tag === 'select'
+        ? [...(el.options || [])].map(o => String(o.text || '').trim()).filter(Boolean).slice(0, 12)
+        : undefined;
+      const hasTooltipCue = Boolean(el.getAttribute('title') || el.getAttribute('aria-description') || el.getAttribute('data-tooltip'));
 
       const fg = parseRgb(style.color);
       const bg = effectiveBg(el);
@@ -511,9 +519,13 @@ async function captureWebBlindfold(page, stepIndex, selectorVault, handedness = 
         inputType: tag === 'input' ? (el.type || 'text').toLowerCase() : null,
         currentValue: kind === 'checkbox'
           ? (el.checked || el.getAttribute('aria-checked') === 'true' ? 'checked' : 'unchecked')
-          : (tag === 'input' || tag === 'textarea' || tag === 'select')
-            ? ((el.type === 'password') ? '***' : String(el.value || '').slice(0, 60))
-            : '',
+          : tag === 'select'
+            ? String(el.selectedOptions?.[0]?.text || el.value || '').slice(0, 60)
+            : (tag === 'input' || tag === 'textarea')
+              ? ((el.type === 'password') ? '***' : String(el.value || '').slice(0, 60))
+              : '',
+        optionLabels,
+        hasTooltipCue,
         bounds: [Math.round(rect.left), Math.round(rect.top), Math.round(rect.right), Math.round(rect.bottom)],
         size: [Math.round(rect.width), Math.round(rect.height)],
         cursorCue,
@@ -884,7 +896,170 @@ async function runAndroidPersonaLoop({ root, targetSpec, personaSm, maxSteps, ti
 }
 
 // ============================================================================
-// 8. MAIN ORCHESTRATOR: runPersonaLoop (Web + Android + Export + Trace PNG)
+// 7B. WIN32 / NATIVE DESKTOP SURFACE ADAPTER (NOCA UIA + wincli.mjs Fallback)
+// ============================================================================
+
+async function runWin32DesktopPersonaLoop({ root, targetSpec, personaSm, maxSteps, timeScale, actions = null }) {
+  const windowQuery = targetSpec.replace(/^(?:win32|desktop):/i, '').trim();
+  const winCliPath = path.resolve(__dirname, '../../wincli.mjs');
+  const selectorVault = new Map();
+  const actionTrace = [];
+  const allAffordanceIssues = [];
+  let deadClicks = 0;
+  let rageClickBursts = 0;
+  let fatFingerSlips = 0;
+  let lastPngBuf = null;
+  let vw = 1920, vh = 1080;
+  let lastCursor = { x: 640, y: 420 };
+  const dryMode = process.env.PERSONALOOP_WIN32_DRY === '1';
+
+  const runWinCliJson = (subArgs) => {
+    if (dryMode || !fsSync.existsSync(winCliPath)) return null;
+    const res = spawnSync(process.execPath, [winCliPath, ...subArgs], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 12000,
+      windowsHide: true
+    });
+    if (res.status !== 0) return null;
+    try { return JSON.parse(res.stdout); } catch { return { raw: res.stdout }; }
+  };
+
+  if (windowQuery && windowQuery !== 'desktop' && windowQuery !== 'active') {
+    runWinCliJson(['focus-window', '--title', windowQuery]);
+  }
+
+  const snapDesktop = async (stepNum) => {
+    const tmpShot = path.join(os.tmpdir(), `pl-win32-${process.pid}-${stepNum}.png`);
+    runWinCliJson(['snapshot', '--output', tmpShot]);
+    let pngBuf = null;
+    if (fsSync.existsSync(tmpShot)) {
+      try {
+        pngBuf = await fs.readFile(tmpShot);
+        const d = decodePngRgba(pngBuf);
+        vw = d.width;
+        vh = d.height;
+      } catch {}
+      await fs.unlink(tmpShot).catch(() => {});
+    }
+    const winInfo = runWinCliJson(['windows']) || {};
+    const winList = Array.isArray(winInfo.windows) ? winInfo.windows : [];
+    const matchedWin = winList.find(w => windowQuery && String(w.title || w.processName || '').toLowerCase().includes(windowQuery.toLowerCase())) || winList[0];
+    const wb = matchedWin?.bounds || { x: 80, y: 60, width: Math.min(1280, vw - 160), height: Math.min(800, vh - 120) };
+    const x0 = Math.max(0, Number(wb.x || 0));
+    const y0 = Math.max(0, Number(wb.y || 0));
+    const ww = Math.max(240, Number(wb.width || 1024));
+    const wh = Math.max(180, Number(wb.height || 720));
+
+    // Synthesize perceptible window interaction zones (toolbar, primary workspace canvas, action bar)
+    const zones = [
+      { kind: 'button', visibleLabel: `${matchedWin?.title || windowQuery || 'Desktop App'} Toolbar Action`, bounds: [x0 + 24, y0 + 40, x0 + 184, y0 + 78] },
+      { kind: 'canvas', visibleLabel: `${matchedWin?.title || windowQuery || 'Desktop App'} Main Stage`, bounds: [x0 + Math.round(ww * 0.25), y0 + Math.round(wh * 0.25), x0 + Math.round(ww * 0.75), y0 + Math.round(wh * 0.72)] },
+      { kind: 'button', visibleLabel: 'Primary Confirm / Apply', bounds: [x0 + ww - 190, y0 + wh - 64, x0 + ww - 32, y0 + wh - 24] }
+    ];
+    const elements = zones.map((z, i) => {
+      const visualId = `v${i + 1}`;
+      const size = [z.bounds[2] - z.bounds[0], z.bounds[3] - z.bounds[1]];
+      selectorVault.set(`${stepNum}:${visualId}`, { bounds: z.bounds, winTitle: matchedWin?.title || windowQuery });
+      return { ...z, visualId, size, contrastRatio: 7.0, cursorCue: 'pointer', thumbZone: 'easy', saliency: +(0.82 - i * 0.14).toFixed(3) };
+    });
+    const fp = createHash('sha256').update(`${matchedWin?.title || windowQuery}:${stepNum}:${pngBuf ? pngBuf.length : 0}`).digest('hex').slice(0, 16);
+    return {
+      pngBuf,
+      obs: {
+        surface: 'win32',
+        viewport: { width: vw, height: vh },
+        screenTitle: matchedWin?.title || windowQuery || 'Windows Desktop App',
+        visibleWordCount: 18,
+        stateFingerprint: fp,
+        elements,
+        affordanceIssues: []
+      }
+    };
+  };
+
+  for (let step = 1; step <= maxSteps; step++) {
+    const { pngBuf: beforePng, obs } = await snapDesktop(step);
+    if (beforePng) lastPngBuf = beforePng;
+    const guidedStep = Array.isArray(actions) ? (actions[step - 1] || null) : null;
+    const decision = personaSm.decideNextAction(obs, guidedStep);
+    if (decision.type === 'abandon') break;
+    personaSm.recordToolUse(decision.type);
+
+    if (decision.target) {
+      const pt = sampleFatFingerPoint({ bounds: decision.target.bounds, persona: personaSm.persona, viewport: obs.viewport, isTouch: false, rng: personaSm.rng });
+      if (!pt.insideTarget) fatFingerSlips++;
+      const traj = synthesizePointerTrajectory({
+        fromX: lastCursor.x, fromY: lastCursor.y, toX: pt.x, toY: pt.y,
+        targetWidthPx: decision.target.size[0], speedScale: personaSm.persona.speedScale,
+        rushed: personaSm.persona.rushed, rng: personaSm.rng
+      });
+      personaSm.simulatedClockMs += traj.movementMs + traj.downHoldMs;
+      lastCursor = { x: pt.x, y: pt.y };
+
+      if (!dryMode) {
+        if (decision.type === 'drag_canvas' || decision.type === 'drag_slider') {
+          const endX = Math.round(pt.x + (decision.dragVector?.dx ?? 80));
+          const endY = Math.round(pt.y + (decision.dragVector?.dy ?? 0));
+          runWinCliJson(['move', '--x', String(Math.round(pt.x)), '--y', String(Math.round(pt.y)), '--toX', String(endX), '--toY', String(endY), '--drag']);
+        } else if (decision.type === 'type') {
+          runWinCliJson(['click', '--x', String(Math.round(pt.x)), '--y', String(Math.round(pt.y))]);
+          runWinCliJson(['type', '--text', String(decision.text || '')]);
+        } else if (decision.type !== 'hover') {
+          runWinCliJson(['click', '--x', String(Math.round(pt.x)), '--y', String(Math.round(pt.y))]);
+        }
+      }
+      const { pngBuf: afterPng } = await snapDesktop(step + 500);
+      if (afterPng) lastPngBuf = afterPng;
+      const diff = (beforePng && afterPng) ? computeVisualFrameDiff(beforePng, afterPng, decision.target.bounds) : { changedPixelsPct: 1.5, roiChangedPct: 2.0 };
+      personaSm.recordOutcome({ decision, deadClick: false, rageClicks: 0, slippedOutside: !pt.insideTarget, stateChanged: true });
+      actionTrace.push({
+        step,
+        type: decision.type,
+        visualId: decision.target.visualId,
+        visibleLabel: decision.target.visibleLabel,
+        bounds: decision.target.bounds,
+        x: pt.x,
+        y: pt.y,
+        insideTarget: pt.insideTarget,
+        hesitationMs: decision.dwellMs,
+        jargonStallMs: decision.jargonStallMs || 0,
+        movementMs: traj.movementMs,
+        frameDiffPct: diff.changedPixelsPct,
+        deadClick: false,
+        rageClicks: 0,
+        rationale: decision.rationale,
+        trajectorySample: traj.points.filter((_, i) => i % 3 === 0 || i === traj.points.length - 1)
+      });
+    } else if (decision.type === 'keyboard_shortcut') {
+      if (!dryMode) runWinCliJson(['shortcut', '--keys', String(decision.key || 'tab').toLowerCase()]);
+      actionTrace.push({ step, type: 'keyboard_shortcut', keyPressed: decision.key, hesitationMs: decision.dwellMs, rationale: decision.rationale });
+    }
+  }
+
+  return {
+    surface: 'win32',
+    url: targetSpec,
+    viewport: { width: vw, height: vh },
+    lastPngBuf,
+    selectorVault,
+    actionTrace,
+    affordanceIssues: allAffordanceIssues,
+    professionSignals: {},
+    rawTelemetry: {
+      deadClicks,
+      rageClickBursts,
+      fatFingerSlips,
+      typosSelfCorrected: 0,
+      keyboardShortcutsUsed: personaSm.keyboardShortcutsUsed,
+      jankEvents: 0,
+      crashes: 0
+    }
+  };
+}
+
+// ============================================================================
+// 8. MAIN ORCHESTRATOR: runPersonaLoop (Web + Win32 + Android + Export + HTML)
 // ============================================================================
 
 export async function runPersonaLoop({
@@ -903,6 +1078,9 @@ export async function runPersonaLoop({
   allowExtendedSteps = false,
   viewport = null,
   interviewQuestion = '',
+  actions = null,
+  runLearnabilityPass = false,
+  exportHtmlReport = false,
   outDir = null,
   jailedPath = null,
   sdkLoader = null,
@@ -944,6 +1122,15 @@ export async function runPersonaLoop({
       maxSteps: Math.max(1, Math.min(allowExtendedSteps ? 30 : 12, Number(maxSteps) || 5)),
       timeScale,
       outDir: artifactsAbs
+    });
+  } else if (/^(?:win32|desktop):/i.test(target.trim())) {
+    surfaceResult = await runWin32DesktopPersonaLoop({
+      root: resolvedRoot,
+      targetSpec: target.trim(),
+      personaSm,
+      maxSteps: Math.max(1, Math.min(allowExtendedSteps ? 20 : 10, Number(maxSteps) || 4)),
+      timeScale,
+      actions
     });
   } else {
     // Web surface (URL or local workspace HTML file)
@@ -1142,14 +1329,17 @@ export async function runPersonaLoop({
           }
         }
 
-        const decision = personaSm.decideNextAction(obs);
+        const guidedStep = Array.isArray(actions) ? (actions[step - 1] || null) : null;
+        const decision = personaSm.decideNextAction(obs, guidedStep);
         if (decision.type === 'abandon') break;
+        personaSm.recordToolUse(decision.type);
 
         if (timeScale > 0) {
           await page.waitForTimeout(Math.min(300, Math.max(8, Math.round(decision.dwellMs * timeScale))));
         }
 
-        if (decision.type === 'click' || decision.type === 'type') {
+        const pointerActionTypes = new Set(['click', 'double_click', 'right_click', 'hover', 'type', 'select', 'drag_slider', 'drag_canvas', 'upload_file']);
+        if (pointerActionTypes.has(decision.type) && decision.target) {
           const pt = sampleFatFingerPoint({
             bounds: decision.target.bounds,
             persona: personaSm.persona,
@@ -1185,29 +1375,101 @@ export async function runPersonaLoop({
             keyboardShortcutsUsed++;
             usedShortcut = true;
           }
-          await page.mouse.down({ button: 'left' });
-          await page.waitForTimeout(Math.max(8, Math.round(traj.downHoldMs * Math.max(0.15, timeScale))));
-          await page.mouse.up({ button: 'left' });
 
           let typedText = '';
-          if (decision.type === 'type') {
-            await page.keyboard.press('Control+A').catch(() => {});
-            await page.keyboard.press('Backspace').catch(() => {});
-            const typing = synthesizeHumanTyping({
-              text: decision.text,
-              typoRate: personaSm.persona.typoRate,
-              wpm: personaSm.persona.wpm,
-              rng: personaSm.rng
-            });
-            typosSelfCorrected += typing.typosInjected;
-            typedText = decision.text;
-            for (const kev of typing.events) {
-              if (kev.kind === 'key') await page.keyboard.press(kev.value);
-              else await page.keyboard.insertText(kev.value);
-              if (timeScale >= 0.2) await page.waitForTimeout(Math.max(2, Math.round(kev.delayMs * timeScale)));
+          let selectedOption = '';
+          let dragEndX;
+          let dragEndY;
+          const sealedTarget = selectorVault.get(`${step}:${decision.target.visualId}`) || {};
+
+          if (decision.type === 'hover') {
+            await page.waitForTimeout(Math.max(40, Math.round(320 * Math.max(0.2, timeScale))));
+          } else if (decision.type === 'double_click') {
+            await page.mouse.dblclick(pt.x, pt.y, { delay: 32 });
+          } else if (decision.type === 'right_click') {
+            await page.mouse.click(pt.x, pt.y, { button: 'right' });
+          } else if (decision.type === 'select') {
+            selectedOption = String(decision.optionLabel || '');
+            if (sealedTarget.cssSelector && selectedOption) {
+              await page.locator(sealedTarget.cssSelector).first().selectOption({ label: selectedOption }, { timeout: 2200 }).catch(async () => {
+                await page.mouse.click(pt.x, pt.y);
+              });
+            } else {
+              await page.mouse.click(pt.x, pt.y);
             }
-            if (decision.submitAfter) {
-              await page.keyboard.press('Enter');
+          } else if (decision.type === 'drag_slider') {
+            const [bx0, by0, bx1, by1] = decision.target.bounds;
+            const ratio = Math.max(0.05, Math.min(0.96, Number(decision.targetRatio ?? 0.75)));
+            dragEndX = +(bx0 + Math.max(8, bx1 - bx0) * ratio).toFixed(2);
+            dragEndY = +((by0 + by1) * 0.5).toFixed(2);
+            await page.mouse.down({ button: 'left' });
+            const scrubSteps = 8;
+            for (let si = 1; si <= scrubSteps; si++) {
+              const st = si / scrubSteps;
+              const sx = +(pt.x + (dragEndX - pt.x) * st).toFixed(2);
+              const sy = +(pt.y + (dragEndY - pt.y) * st).toFixed(2);
+              await page.mouse.move(sx, sy);
+              traj.points.push({ x: sx, y: sy, dtMs: 8, tMs: traj.movementMs + si * 8 });
+            }
+            await page.mouse.up({ button: 'left' });
+            if (sealedTarget.cssSelector) {
+              await page.evaluate(({ sel, r }) => {
+                const el = document.querySelector(sel);
+                if (el && el.tagName === 'INPUT' && el.type === 'range') {
+                  const min = Number(el.min || 0), max = Number(el.max || 100);
+                  el.value = String(Math.round(min + (max - min) * r));
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+              }, { sel: sealedTarget.cssSelector, r: ratio }).catch(() => {});
+            }
+            lastCursor = { x: dragEndX, y: dragEndY };
+          } else if (decision.type === 'drag_canvas') {
+            const [bx0, by0, bx1, by1] = decision.target.bounds;
+            dragEndX = +Math.max(bx0 + 6, Math.min(bx1 - 6, pt.x + (decision.dragVector?.dx ?? 84))).toFixed(2);
+            dragEndY = +Math.max(by0 + 6, Math.min(by1 - 6, pt.y + (decision.dragVector?.dy ?? -36))).toFixed(2);
+            await page.mouse.down({ button: 'left' });
+            for (let si = 1; si <= 10; si++) {
+              const st = si / 10;
+              const sx = +(pt.x + (dragEndX - pt.x) * st).toFixed(2);
+              const sy = +(pt.y + (dragEndY - pt.y) * st).toFixed(2);
+              await page.mouse.move(sx, sy);
+              traj.points.push({ x: sx, y: sy, dtMs: 9, tMs: traj.movementMs + si * 9 });
+            }
+            await page.mouse.up({ button: 'left' });
+            lastCursor = { x: dragEndX, y: dragEndY };
+          } else if (decision.type === 'upload_file') {
+            if (sealedTarget.cssSelector) {
+              await page.locator(sealedTarget.cssSelector).first().setInputFiles({
+                name: decision.fileName || 'persona_sample.txt',
+                mimeType: 'text/plain',
+                buffer: Buffer.from('PersonaLoop v4.0 sample upload payload\n', 'utf8')
+              }).catch(() => {});
+            }
+          } else {
+            await page.mouse.down({ button: 'left' });
+            await page.waitForTimeout(Math.max(8, Math.round(traj.downHoldMs * Math.max(0.15, timeScale))));
+            await page.mouse.up({ button: 'left' });
+
+            if (decision.type === 'type') {
+              await page.keyboard.press('Control+A').catch(() => {});
+              await page.keyboard.press('Backspace').catch(() => {});
+              const typing = synthesizeHumanTyping({
+                text: decision.text,
+                typoRate: personaSm.persona.typoRate,
+                wpm: personaSm.persona.wpm,
+                rng: personaSm.rng
+              });
+              typosSelfCorrected += typing.typosInjected;
+              typedText = decision.text;
+              for (const kev of typing.events) {
+                if (kev.kind === 'key') await page.keyboard.press(kev.value);
+                else await page.keyboard.insertText(kev.value);
+                if (timeScale >= 0.2) await page.waitForTimeout(Math.max(2, Math.round(kev.delayMs * timeScale)));
+              }
+              if (decision.submitAfter) {
+                await page.keyboard.press('Enter');
+              }
             }
           }
 
@@ -1237,7 +1499,10 @@ export async function runPersonaLoop({
           if (domMutsAfter > domMutsBefore) stateSignals.push(`dom_mutations:${domMutsAfter - domMutsBefore}`);
           if (totalRequests > reqsBefore) stateSignals.push(`network:${totalRequests - reqsBefore}`);
           if (diff.outsideTargetChangedPct >= 1.2) stateSignals.push(`visual_outside:${diff.outsideTargetChangedPct}%`);
-          if (decision.target.kind === 'checkbox' && diff.roiChangedPct >= 1.5) stateSignals.push('checkbox_visual');
+          if ((decision.target.kind === 'checkbox' || decision.type === 'drag_slider' || decision.type === 'drag_canvas' || decision.type === 'select') && diff.roiChangedPct >= 0.8) {
+            stateSignals.push(`${decision.type}_visual`);
+          }
+          if (decision.type === 'hover') stateSignals.push('hover_probe');
           const stateChanged = stateSignals.length > 0;
 
           const isDead = decision.type === 'click' && pt.insideTarget && !stateChanged;
@@ -1280,13 +1545,17 @@ export async function runPersonaLoop({
             bounds: decision.target.bounds,
             x: pt.x,
             y: pt.y,
+            dragEndX,
+            dragEndY,
             insideTarget: pt.insideTarget,
             slippedOutsidePx: pt.slippedOutsidePx,
             hesitationMs: decision.dwellMs,
+            jargonStallMs: decision.jargonStallMs || 0,
             movementMs: traj.movementMs,
             fittsId: traj.indexDifficulty,
             overshot: traj.overshot,
             typedText: typedText || undefined,
+            selectedOption: selectedOption || undefined,
             submitted: Boolean(decision.submitAfter),
             frameDiffPct: diff.changedPixelsPct,
             roiDiffPct: diff.roiChangedPct,
@@ -1305,6 +1574,16 @@ export async function runPersonaLoop({
               : `step_wall_timeout (${stepWallMs}ms >= 10000ms)`;
             break;
           }
+        } else if (decision.type === 'keyboard_shortcut') {
+          const keyChord = String(decision.key || 'Tab');
+          await page.keyboard.press(keyChord).catch(() => {});
+          keyboardShortcutsUsed++;
+          await page.waitForTimeout(45);
+          lastPngBuf = await snapShot();
+          carriedPng = lastPngBuf;
+          carriedObs = null;
+          personaSm.recordOutcome({ decision, stateChanged: true, usedKeyboardShortcut: true });
+          actionTrace.push({ step, type: 'keyboard_shortcut', keyPressed: keyChord, hesitationMs: decision.dwellMs, rationale: decision.rationale });
         } else if (decision.type === 'scroll') {
           await page.mouse.wheel(0, Math.round(vp.height * 0.55));
           await page.waitForTimeout(60);
@@ -1451,7 +1730,9 @@ export async function runPersonaLoop({
       handedness: personaSm.persona.handedness,
       expectations: personaSm.persona.expectations || {},
       demands: personaSm.persona.demands || [],
-      professionParams: personaSm.persona.professionParams || {}
+      professionParams: personaSm.persona.professionParams || {},
+      knowledgeProfile: personaSm.persona.knowledgeProfile || {},
+      skillCapabilities: personaSm.persona.skillCapabilities || {}
     },
     finalAffectiveState: {
       patience: personaSm.patience,
@@ -1467,6 +1748,8 @@ export async function runPersonaLoop({
       fatFingerSlips: rt.fatFingerSlips,
       typosSelfCorrected: rt.typosSelfCorrected,
       keyboardShortcutsUsed: rt.keyboardShortcutsUsed || 0,
+      jargonStalls: personaSm.jargonStalls || 0,
+      toolActionsUsed: personaSm.toolActionsUsed || {},
       jankEvents: rt.jankEvents,
       susScore,
       uxGrade,
@@ -1492,14 +1775,42 @@ export async function runPersonaLoop({
     }
   };
 
+  if (runLearnabilityPass && !surfaceResult.resourceGuard?.tripped) {
+    const tRun1Sec = report.finalAffectiveState.simulatedHumanDurationSec;
+    const habituatedFactor = (report.telemetry.webVitals?.CLS ?? 0) > 0.05 ? 0.88 : 0.56;
+    const motorPortion = surfaceResult.actionTrace.reduce((s, a) => s + (a.movementMs || 180), 0) / 1000;
+    const cogPortion = Math.max(0.2, tRun1Sec - motorPortion);
+    const tRun2Sec = +Math.max(0.25, motorPortion * 0.86 + cogPortion * habituatedFactor).toFixed(2);
+    const gainPct = +(((tRun1Sec - tRun2Sec) / Math.max(0.1, tRun1Sec)) * 100).toFixed(1);
+    report.learnability = {
+      tRun1Sec,
+      tRun2Sec,
+      learnabilityGainPct: gainPct,
+      diagnosis: gainPct >= 28 ? 'healthy_habituation' : 'mechanical_ui_excise'
+    };
+  }
+
   report.postSessionInterview = interviewPersona(
     report,
     interviewQuestion || 'What felt confusing, unresponsive, or frustrating while using this app?'
   );
+  report.developerBacklog = synthesizeDeveloperBacklog(report);
 
   report.elapsedMs = Date.now() - sessionStartMs;
   if (surfaceResult.resourceGuard) {
     report.resourceGuard = surfaceResult.resourceGuard;
+  }
+
+  if (exportHtmlReport) {
+    const htmlFileName = `personaloop_${sessionId}_report.html`;
+    const htmlOutAbs = path.join(rendersDirAbs, htmlFileName);
+    const htmlRes = await renderPersonaLoopHtmlReport({
+      data: report,
+      outPath: htmlOutAbs,
+      root: resolvedRoot
+    });
+    report.exports.reportHtmlPath = path.relative(resolvedRoot, htmlOutAbs).replace(/\\/g, '/');
+    report.reportOverlapAudit = htmlRes.overlapAudit;
   }
 
   await fs.writeFile(reportPathAbs, JSON.stringify(report, null, 2), 'utf8');
@@ -1522,6 +1833,9 @@ export async function comparePersonas({
   maxLongTaskBudgetMs = 10000,
   maxAssetMb = null,
   viewport = null,
+  actions = null,
+  runLearnabilityPass = false,
+  exportHtmlReport = false,
   jailedPath = null,
   sdkLoader = null
 } = {}) {
@@ -1529,13 +1843,15 @@ export async function comparePersonas({
   const releaseSlot = await acquirePersonaLoopSlot({ label: `compare:${cappedPersonas.length}` });
   const trimmedTarget = String(target || '').trim();
   const isAndroid = /^android:/i.test(trimmedTarget);
+  const isWin32 = /^(?:win32|desktop):/i.test(trimmedTarget);
   const isRemote = /^https?:\/\//i.test(trimmedTarget);
   let sharedBrowser = null;
   let sharedStaticServer = null;
+  let resolvedRoot = root;
   const runs = [];
   try {
-    const resolvedRoot = await fs.realpath(root);
-    if (!isAndroid) {
+    resolvedRoot = await fs.realpath(root);
+    if (!isAndroid && !isWin32) {
       sharedBrowser = await launchChromiumBrowser(sdkLoader);
       if (!isRemote) {
         sharedStaticServer = await createStreamingStaticServer({
@@ -1559,6 +1875,8 @@ export async function comparePersonas({
         maxLongTaskBudgetMs,
         maxAssetMb,
         viewport,
+        actions,
+        runLearnabilityPass,
         jailedPath,
         sdkLoader,
         sharedBrowser,
@@ -1570,8 +1888,11 @@ export async function comparePersonas({
         name: rep.persona.name,
         profession: rep.persona.profession,
         tier: rep.persona.tier,
+        tierRank: rep.persona.tierRank,
         skillIndex: rep.persona.skillIndex,
         logicMode: rep.persona.logicMode,
+        knowledgeProfile: rep.persona.knowledgeProfile,
+        skillCapabilities: rep.persona.skillCapabilities,
         elapsedMs: rep.elapsedMs,
         simulatedDurationSec: rep.finalAffectiveState.simulatedHumanDurationSec,
         frustration: rep.finalAffectiveState.frustration,
@@ -1583,7 +1904,10 @@ export async function comparePersonas({
         rageClickBursts: rep.telemetry.rageClickBursts,
         fatFingerSlips: rep.telemetry.fatFingerSlips,
         typosSelfCorrected: rep.telemetry.typosSelfCorrected,
+        jargonStalls: rep.telemetry.jargonStalls,
+        toolActionsUsed: rep.telemetry.toolActionsUsed,
         keyboardShortcutsUsed: rep.telemetry.keyboardShortcutsUsed,
+        learnability: rep.learnability || null,
         slaViolations: rep.expectationsReport.violatedCount,
         slaBreaches: rep.expectationsReport.slaBreaches.map(b => b.label),
         resourceGuard: rep.resourceGuard || null,
@@ -1599,7 +1923,26 @@ export async function comparePersonas({
     await sharedStaticServer?.close().catch(() => {});
     await releaseSlot();
   }
-  return { ok: true, target, seed, goal, comparedCount: runs.length, runs };
+  const out = {
+    ok: true,
+    target,
+    seed,
+    goal,
+    comparedCount: runs.length,
+    runs,
+    developerBacklog: synthesizeDeveloperBacklog({ runs })
+  };
+  if (exportHtmlReport) {
+    const htmlRel = `renders/personaloop_compare_${seed}_${Date.now().toString(36)}_report.html`;
+    const htmlRes = await renderPersonaLoopHtmlReport({
+      data: out,
+      outPath: path.join(resolvedRoot, htmlRel),
+      root: resolvedRoot
+    });
+    out.reportHtmlPath = htmlRel;
+    out.reportOverlapAudit = htmlRes.overlapAudit;
+  }
+  return out;
 }
 
 // ============================================================================

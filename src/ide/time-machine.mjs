@@ -14,7 +14,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
+import { fileURLToPath } from 'node:url';
 
 const SKIP_SCAN_DIRS = new Set([
   '.git', 'node_modules', '.agents', '.bridge', '.sessions', '.worktrees', 'worktrees',
@@ -37,7 +39,8 @@ const ledgerCache = new Map();
 // Deduplicates concurrent initial baseline scans for the same (root, actor)
 const baselineInFlight = new Map();
 const ASYNC_MANIFEST_HASH_CAP_BYTES = 16 * 1024 * 1024;
-const ASYNC_BASELINE_CAS_CAP_BYTES = 4 * 1024 * 1024;
+const ASYNC_BASELINE_CAS_CAP_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_BASELINES = Math.max(2, Number(process.env.GLB_MAX_BASELINES || 10));
 let shadowGitQueue = Promise.resolve();
 
 function yieldToEventLoop() {
@@ -265,6 +268,111 @@ export function restoreFileFromCasSync(root, sha256, absDest) {
   statHashMemo.set(absDest, { mtimeMs: newSt.mtimeMs, size: newSt.size, sha256 });
 }
 
+export function storeManifestInCasSync(root, manifest) {
+  const json = JSON.stringify(manifest || {});
+  const sha = createHash('sha256').update(json, 'utf8').digest('hex');
+  const dest = casBlobPath(root, sha);
+  if (!fs.existsSync(dest)) {
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, json, 'utf8');
+    try {
+      fs.renameSync(tmp, dest);
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch {}
+    }
+  }
+  return { manifestCasSha256: sha, fileCount: Object.keys(manifest || {}).length };
+}
+
+export async function storeManifestInCasAsync(root, manifest) {
+  const json = JSON.stringify(manifest || {});
+  const sha = createHash('sha256').update(json, 'utf8').digest('hex');
+  const dest = casBlobPath(root, sha);
+  if (!(await pathExistsAsync(dest))) {
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+    await fsp.writeFile(tmp, json, 'utf8');
+    try {
+      await fsp.rename(tmp, dest);
+    } catch {
+      try { await fsp.rm(tmp, { force: true }); } catch {}
+    }
+  }
+  return { manifestCasSha256: sha, fileCount: Object.keys(manifest || {}).length };
+}
+
+export function readManifestFromCasSync(root, sha256) {
+  if (!sha256 || typeof sha256 !== 'string' || sha256.startsWith('stat:')) return null;
+  const src = casBlobPath(root, sha256);
+  if (!fs.existsSync(src)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(src, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveRecordPreStateSync(root, record) {
+  if (!record || typeof record !== 'object') return null;
+  if (record.preState && typeof record.preState === 'object' && Object.keys(record.preState).length > 0) {
+    return record.preState;
+  }
+  if (record.manifestCasSha256) {
+    return readManifestFromCasSync(root, record.manifestCasSha256);
+  }
+  return record.preState && typeof record.preState === 'object' ? record.preState : {};
+}
+
+function pruneBaselineRecords(records, maxBaselines = DEFAULT_MAX_BASELINES) {
+  const cap = Math.max(2, Number(maxBaselines) || DEFAULT_MAX_BASELINES);
+  const baselineIndices = [];
+  for (let i = 0; i < records.length; i++) {
+    if (records[i]?.kind === 'baseline') baselineIndices.push(i);
+  }
+  if (baselineIndices.length <= cap) return { records, prunedCount: 0 };
+  const keepIndices = new Set([baselineIndices[0], ...baselineIndices.slice(-(cap - 1))]);
+  const next = [];
+  let prunedCount = 0;
+  for (let i = 0; i < records.length; i++) {
+    if (records[i]?.kind === 'baseline' && !keepIndices.has(i)) {
+      prunedCount++;
+      continue;
+    }
+    next.push(records[i]);
+  }
+  return { records: next, prunedCount };
+}
+
+export async function compactTimeMachineLedger(root, { maxBaselines = DEFAULT_MAX_BASELINES } = {}) {
+  return withLedgerLock(root, async () => {
+    const records = readTurnLedgerSync(root);
+    if (!records.length) return { ok: true, compactedBaselines: 0, prunedBaselines: 0, remainingRecords: 0 };
+    let compactedBaselines = 0;
+    const updated = records.map((rec) => {
+      if (rec?.kind === 'baseline' && !rec.manifestCasSha256 && rec.preState && typeof rec.preState === 'object' && Object.keys(rec.preState).length > 0) {
+        const { manifestCasSha256, fileCount } = storeManifestInCasSync(root, rec.preState);
+        compactedBaselines++;
+        return {
+          ...rec,
+          fileCount,
+          manifestCasSha256,
+          touchedFiles: [],
+          preState: null,
+          postState: null
+        };
+      }
+      return rec;
+    });
+    const { records: pruned, prunedCount } = pruneBaselineRecords(updated, maxBaselines);
+    if (compactedBaselines > 0 || prunedCount > 0) {
+      rewriteTurnLedgerSync(root, pruned);
+    }
+    return { ok: true, compactedBaselines, prunedBaselines: prunedCount, remainingRecords: pruned.length };
+  });
+}
+
 export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnlyCas = false, maxFiles = 2000, maxScanMs = 450 } = {}) {
   const manifest = Object.create(null);
   let count = 0;
@@ -315,6 +423,226 @@ export function scanWorkspaceManifestSync(root, { storeInCas = false, sqliteOnly
   return manifest;
 }
 
+const __tmDirname = path.dirname(fileURLToPath(import.meta.url));
+let cachedRustFsCasBin = null;
+let rustFsCasDaemon = null;
+
+function resolveRustFsCasBin() {
+  if (process.platform !== 'win32' || process.env.MCP_DISABLE_RUST_FS_CAS === '1') return '';
+  if (process.env.MCP_FS_CAS_BIN && fs.existsSync(process.env.MCP_FS_CAS_BIN)) {
+    return process.env.MCP_FS_CAS_BIN;
+  }
+  if (cachedRustFsCasBin && fs.existsSync(cachedRustFsCasBin)) return cachedRustFsCasBin;
+  const bases = [
+    path.resolve(__tmDirname, '..', '..'),
+    path.resolve(__tmDirname),
+    process.cwd()
+  ];
+  const rels = [
+    path.join('dist', 'bin', 'mcp-fs-cas.exe'),
+    path.join('bin', 'mcp-fs-cas.exe'),
+    path.join('crates', 'target', 'release', 'mcp-fs-cas.exe')
+  ];
+  for (const b of bases) {
+    for (const r of rels) {
+      const full = path.join(b, r);
+      if (fs.existsSync(full)) {
+        cachedRustFsCasBin = full;
+        return full;
+      }
+    }
+  }
+  return '';
+}
+
+function setDaemonRefState(daemon, active) {
+  if (!daemon?.proc) return;
+  try {
+    if (active) {
+      daemon.proc.ref?.();
+      daemon.proc.stdout?.ref?.();
+    } else {
+      daemon.proc.unref?.();
+      daemon.proc.stdin?.unref?.();
+      daemon.proc.stdout?.unref?.();
+    }
+  } catch {}
+}
+
+function ensureRustFsCasDaemon() {
+  const bin = resolveRustFsCasBin();
+  if (!bin) return null;
+  if (rustFsCasDaemon && rustFsCasDaemon.proc && !rustFsCasDaemon.dead) {
+    return rustFsCasDaemon;
+  }
+  let proc;
+  try {
+    proc = spawn(bin, ['--daemon'], {
+      cwd: path.dirname(bin),
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true
+    });
+  } catch {
+    return null;
+  }
+  const state = {
+    proc,
+    dead: false,
+    nextId: 1,
+    tail: '',
+    rawLines: [],
+    decoder: new StringDecoder('utf8'),
+    pending: new Map()
+  };
+  const failAll = (reason) => {
+    if (state.dead) return;
+    state.dead = true;
+    if (rustFsCasDaemon === state) rustFsCasDaemon = null;
+    for (const [, entry] of state.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(reason));
+    }
+    state.pending.clear();
+  };
+  proc.on('error', (err) => failAll(err?.message || 'mcp-fs-cas spawn error'));
+  proc.on('close', (code) => failAll(`mcp-fs-cas exited (${code})`));
+  proc.stdout.on('data', (chunk) => {
+    const piece = state.decoder.write(chunk);
+    if (!piece) return;
+    const block = state.tail ? state.tail + piece : piece;
+    let start = 0;
+    let nl;
+    while ((nl = block.indexOf('\n', start)) !== -1) {
+      let end = nl;
+      if (end > start && block.charCodeAt(end - 1) === 13) end--;
+      if (end > start) {
+        if (block.charCodeAt(start) === 64 && block.charCodeAt(start + 1) === 9) {
+          state.rawLines.push(block.slice(start, end));
+        } else {
+          const line = block.slice(start, end);
+          let msg = null;
+          try {
+            msg = JSON.parse(line);
+          } catch {}
+          if (msg) {
+            const batchLines = state.rawLines;
+            state.rawLines = [];
+            const waiter = state.pending.get(msg.id);
+            if (waiter) {
+              state.pending.delete(msg.id);
+              clearTimeout(waiter.timer);
+              if (state.pending.size === 0) setDaemonRefState(state, false);
+              msg.rawLines = batchLines;
+              waiter.resolve(msg);
+            }
+          }
+        }
+      }
+      start = nl + 1;
+    }
+    state.tail = start < block.length ? block.slice(start) : '';
+  });
+  setDaemonRefState(state, false);
+  rustFsCasDaemon = state;
+  return state;
+}
+
+function callRustFsCasDaemon(payload, timeoutMs = 15000) {
+  const daemon = ensureRustFsCasDaemon();
+  if (!daemon) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const id = daemon.nextId++;
+    const timer = setTimeout(() => {
+      daemon.pending.delete(id);
+      if (daemon.pending.size === 0) setDaemonRefState(daemon, false);
+      try { daemon.proc.kill(); } catch {}
+      daemon.dead = true;
+      if (rustFsCasDaemon === daemon) rustFsCasDaemon = null;
+      reject(new Error('mcp-fs-cas request timed out'));
+    }, timeoutMs);
+    timer.unref?.();
+    daemon.pending.set(id, { resolve, reject, timer });
+    setDaemonRefState(daemon, true);
+    try {
+      daemon.proc.stdin.write(JSON.stringify({ ...payload, id }) + '\n');
+    } catch (err) {
+      daemon.pending.delete(id);
+      clearTimeout(timer);
+      if (daemon.pending.size === 0) setDaemonRefState(daemon, false);
+      reject(err);
+    }
+  });
+}
+
+export async function prewarmRustFsCasDaemon() {
+  if (!resolveRustFsCasBin()) return false;
+  try {
+    const res = await callRustFsCasDaemon({ op: 'ping' }, 5000);
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function resetTimeMachineMemoForBench() {
+  statHashMemo.clear();
+  if (rustFsCasDaemon && !rustFsCasDaemon.dead) {
+    try {
+      await callRustFsCasDaemon({ op: 'reset_memo' }, 3000);
+    } catch {}
+  }
+}
+
+export async function shutdownRustFsCasDaemon() {
+  const d = rustFsCasDaemon;
+  rustFsCasDaemon = null;
+  if (!d || d.dead) return;
+  d.dead = true;
+  try { d.proc.stdin.end(); } catch {}
+  try { d.proc.kill(); } catch {}
+}
+
+async function scanWorkspaceManifestViaRustAsync(root, opts) {
+  if (!resolveRustFsCasBin()) return null;
+  try {
+    const res = await callRustFsCasDaemon(
+      {
+        op: 'scan',
+        root: path.resolve(root),
+        storeInCas: Boolean(opts.storeInCas),
+        sqliteOnlyCas: Boolean(opts.sqliteOnlyCas),
+        maxFiles: opts.maxFiles,
+        maxScanMs: opts.maxScanMs,
+        maxSingleFileHashBytes: opts.maxSingleFileHashBytes,
+        maxCasCopyBytes: opts.maxCasCopyBytes
+      },
+      Math.max(5000, Number(opts.maxScanMs || 450) + 5000)
+    );
+    if (!res || !res.ok || !Array.isArray(res.rawLines)) return null;
+    const manifest = Object.create(null);
+    const lines = res.rawLines;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const t1 = line.indexOf('\t', 2);
+      const t2 = line.indexOf('\t', t1 + 1);
+      const t3 = line.indexOf('\t', t2 + 1);
+      if (t1 > 1 && t2 > t1 && t3 > t2) {
+        manifest[line.slice(2, t1)] = {
+          exists: true,
+          sha256: line.slice(t1 + 1, t2),
+          size: Number(line.slice(t2 + 1, t3)),
+          mtimeMs: Number(line.slice(t3 + 1))
+        };
+      }
+      if ((i & 255) === 255) await yieldToEventLoop();
+    }
+    Object.defineProperty(manifest, '_truncated', { value: Boolean(res.truncated), enumerable: false });
+    return manifest;
+  } catch {
+    return null;
+  }
+}
+
 export async function scanWorkspaceManifestAsync(
   root,
   {
@@ -327,6 +655,16 @@ export async function scanWorkspaceManifestAsync(
     maxCasCopyBytes = ASYNC_BASELINE_CAS_CAP_BYTES
   } = {}
 ) {
+  const rustManifest = await scanWorkspaceManifestViaRustAsync(root, {
+    storeInCas,
+    sqliteOnlyCas,
+    maxFiles,
+    maxScanMs,
+    maxSingleFileHashBytes,
+    maxCasCopyBytes
+  });
+  if (rustManifest) return rustManifest;
+
   const manifest = Object.create(null);
   let count = 0;
   let truncated = false;
@@ -376,7 +714,8 @@ export async function scanWorkspaceManifestAsync(
           const isSqlite = SQLITE_RE.test(entry.name);
           const useFastFp = !isSqlite && st.size > maxSingleFileHashBytes;
           const sha256 = useFastFp ? fastStatFingerprint(st) : await computeFileSha256Async(abs, st);
-          if (!useFastFp && ((storeInCas && st.size <= maxCasCopyBytes) || (sqliteOnlyCas && isSqlite))) {
+          const shouldStoreCas = !useFastFp && (sqliteOnlyCas ? isSqlite : (storeInCas && st.size <= maxCasCopyBytes));
+          if (shouldStoreCas) {
             await storeFileInCasAsync(root, abs, sha256, st);
           }
           manifest[rel] = { exists: true, sha256, size: st.size, mtimeMs: st.mtimeMs };
@@ -717,7 +1056,8 @@ export function beginTimeMachineTurn(root, {
   const hasBaseline = existing.some((r) => r.pinned && r.actor === actor);
   if (!hasBaseline) {
     const baselineManifest = scanWorkspaceManifestSync(root, { storeInCas: true });
-    appendTurnLedgerSync(root, {
+    const { manifestCasSha256, fileCount } = storeManifestInCasSync(root, baselineManifest);
+    const baselineRecord = {
       turnId: `base-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`,
       transactionId: txId,
       timestamp: new Date().toISOString(),
@@ -728,17 +1068,26 @@ export function beginTimeMachineTurn(root, {
       tool: 'session_baseline',
       kind: 'baseline',
       pinned: true,
-      summary: `Pinned baseline for ${actor}`,
-      touchedFiles: Object.keys(baselineManifest),
-      preState: baselineManifest,
-      postState: baselineManifest
-    });
+      summary: `Pinned baseline for ${actor} (${fileCount} files)`,
+      fileCount,
+      manifestCasSha256,
+      touchedFiles: [],
+      preState: null,
+      postState: null
+    };
+    const nextRecords = [...existing, baselineRecord];
+    const { records: pruned, prunedCount } = pruneBaselineRecords(nextRecords);
+    if (prunedCount > 0) {
+      rewriteTurnLedgerSync(root, pruned);
+    } else {
+      appendTurnLedgerSync(root, baselineRecord);
+    }
   }
 
   let preManifest = null;
   if (fullScan) {
     preManifest = scanWorkspaceManifestSync(root, {
-      storeInCas: false,
+      storeInCas: true,
       sqliteOnlyCas: true
     });
   }
@@ -810,10 +1159,11 @@ export async function beginTimeMachineTurnAsync(root, {
         await readTurnLedgerAsync(root);
         if (ledgerCache.get(resolvedKey)?.baselineActors.has(actor)) return;
         const baselineManifest = await scanWorkspaceManifestAsync(root, { storeInCas: true });
+        const { manifestCasSha256, fileCount } = await storeManifestInCasAsync(root, baselineManifest);
         await withLedgerLock(root, async () => {
-          await readTurnLedgerAsync(root);
+          const existing = await readTurnLedgerAsync(root);
           if (ledgerCache.get(resolvedKey)?.baselineActors.has(actor)) return;
-          await appendTurnLedgerAsync(root, {
+          const baselineRecord = {
             turnId: `base-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`,
             transactionId: txId,
             timestamp: new Date().toISOString(),
@@ -824,11 +1174,19 @@ export async function beginTimeMachineTurnAsync(root, {
             tool: 'session_baseline',
             kind: 'baseline',
             pinned: true,
-            summary: `Pinned baseline for ${actor}`,
-            touchedFiles: Object.keys(baselineManifest),
-            preState: baselineManifest,
-            postState: baselineManifest
-          });
+            summary: `Pinned baseline for ${actor} (${fileCount} files)`,
+            fileCount,
+            manifestCasSha256,
+            touchedFiles: [],
+            preState: null,
+            postState: null
+          };
+          const { records: pruned, prunedCount } = pruneBaselineRecords([...existing, baselineRecord]);
+          if (prunedCount > 0) {
+            rewriteTurnLedgerSync(root, pruned);
+          } else {
+            await appendTurnLedgerAsync(root, baselineRecord);
+          }
         });
       })().finally(() => {
         baselineInFlight.delete(inflightKey);
@@ -841,7 +1199,7 @@ export async function beginTimeMachineTurnAsync(root, {
   let preManifest = null;
   if (fullScan) {
     preManifest = await scanWorkspaceManifestAsync(root, {
-      storeInCas: false,
+      storeInCas: true,
       sqliteOnlyCas: true
     });
   }
@@ -1010,11 +1368,25 @@ export async function finalizeTimeMachineTurn(ctx, { extraTouchedPaths = [], sum
     if (process.env.GLB_SYNC_SHADOW_GIT === '1') {
       gitCommit = await commitShadowGitVault(root, touchedFiles, `[${ctx.turnId}] ${ctx.actor}: ${cleanSummary}`);
     } else {
+      gitCommit = 'pending';
+      const targetTurnId = ctx.turnId;
       shadowGitQueue = shadowGitQueue
         .catch(() => {})
-        .then(() => commitShadowGitVault(root, touchedFiles, `[${ctx.turnId}] ${ctx.actor}: ${cleanSummary}`))
+        .then(async () => {
+          const sha = await commitShadowGitVault(root, touchedFiles, `[${targetTurnId}] ${ctx.actor}: ${cleanSummary}`);
+          if (!fs.existsSync(ledgerFilePath(root))) return sha;
+          await withLedgerLock(root, async () => {
+            if (!fs.existsSync(ledgerFilePath(root))) return;
+            const recs = readTurnLedgerSync(root);
+            const idx = recs.findIndex((r) => r.turnId === targetTurnId);
+            if (idx >= 0 && recs[idx].gitCommit === 'pending') {
+              recs[idx].gitCommit = sha || null;
+              rewriteTurnLedgerSync(root, recs);
+            }
+          }).catch(() => {});
+          return sha;
+        })
         .catch(() => null);
-      gitCommit = 'queued';
     }
   }
 
@@ -1142,41 +1514,85 @@ async function undoWorkspaceTurnLocked(root, {
   const allowSet = Array.isArray(filterPaths) && filterPaths.length ? new Set(filterPaths.map(normalizeRel)) : null;
 
   if (mode === 'full_workspace') {
-    const desiredState = target.kind === 'baseline' ? target.preState : target.preState;
-    const currentManifest = scanWorkspaceManifestSync(root, { storeInCas: true });
-    const preUndoState = Object.create(null);
-    const postUndoState = Object.create(null);
-    const restored = [];
-    const trashed = [];
-
-    if (target.kind === 'baseline') {
-      const toTrash = Object.keys(currentManifest).filter((rel) => !desiredState[rel] && (!allowSet || allowSet.has(rel)));
-      if (toTrash.length) {
-        const tm = softTrashFilesSync(root, toTrash, { turnId: target.turnId, conversationId, account, reason: 'full_workspace_undo' });
-        if (tm) trashed.push(...tm.files.map((f) => f.path));
-        for (const rel of toTrash) {
-          preUndoState[rel] = currentManifest[rel];
-          postUndoState[rel] = { exists: false, sha256: '', size: 0 };
-        }
-      }
+    const desiredState = resolveRecordPreStateSync(root, target);
+    if (!desiredState || typeof desiredState !== 'object') {
+      return { ok: false, error: `Cannot restore ${target.turnId}: baseline manifest CAS blob missing.` };
     }
+    const currentManifest = scanWorkspaceManifestSync(root, { storeInCas: true });
+
+    // Preflight: validate every required CAS blob and jailed path BEFORE modifying any file on disk
+    const plannedOps = [];
     for (const [rel, want] of Object.entries(desiredState || {})) {
       if (allowSet && !allowSet.has(rel)) continue;
       if (isProtectedInternalRel(rel)) continue;
       const cur = currentManifest[rel] || { exists: false, sha256: '', size: 0 };
       if (cur.exists === want.exists && cur.sha256 === want.sha256) continue;
-      preUndoState[rel] = cur;
       const abs = resolveJailedTimeMachinePathSync(root, rel);
       if (want.exists && want.sha256) {
-        restoreFileFromCasSync(root, want.sha256, abs);
-        postUndoState[rel] = want;
-        restored.push(rel);
+        if (String(want.sha256).startsWith('stat:') || !fs.existsSync(casBlobPath(root, want.sha256))) {
+          return { ok: false, error: `Cannot restore ${rel}: pre-turn CAS blob ${String(want.sha256).slice(0, 12)} missing.` };
+        }
+        plannedOps.push({ rel, abs, cur, want, op: 'restore' });
       } else if (fs.existsSync(abs)) {
-        softTrashFilesSync(root, [rel], { turnId: target.turnId, conversationId, account, reason: 'full_workspace_undo' });
-        postUndoState[rel] = { exists: false, sha256: '', size: 0 };
-        trashed.push(rel);
+        plannedOps.push({ rel, abs, cur, want, op: 'trash' });
       }
     }
+
+    const preUndoState = Object.create(null);
+    const postUndoState = Object.create(null);
+    const restored = [];
+    const trashed = [];
+    const appliedOps = [];
+    const appliedTrashIds = [];
+
+    try {
+      if (target.kind === 'baseline') {
+        const toTrash = Object.keys(currentManifest).filter((rel) => !desiredState[rel] && (!allowSet || allowSet.has(rel)));
+        if (toTrash.length) {
+          const tm = softTrashFilesSync(root, toTrash, { turnId: target.turnId, conversationId, account, reason: 'full_workspace_undo' });
+          if (tm) {
+            trashed.push(...tm.files.map((f) => f.path));
+            if (tm.trashId) appliedTrashIds.push(tm.trashId);
+          }
+          for (const rel of toTrash) {
+            preUndoState[rel] = currentManifest[rel];
+            postUndoState[rel] = { exists: false, sha256: '', size: 0 };
+          }
+        }
+      }
+      for (const item of plannedOps) {
+        preUndoState[item.rel] = item.cur;
+        if (item.op === 'restore') {
+          restoreFileFromCasSync(root, item.want.sha256, item.abs);
+          postUndoState[item.rel] = item.want;
+          restored.push(item.rel);
+          appliedOps.push(item);
+        } else {
+          const tm = softTrashFilesSync(root, [item.rel], { turnId: target.turnId, conversationId, account, reason: 'full_workspace_undo' });
+          if (tm?.trashId) appliedTrashIds.push(tm.trashId);
+          postUndoState[item.rel] = { exists: false, sha256: '', size: 0 };
+          trashed.push(item.rel);
+          appliedOps.push(item);
+        }
+      }
+    } catch (err) {
+      // Transactional rollback of any partial mutations
+      for (let i = appliedOps.length - 1; i >= 0; i--) {
+        const item = appliedOps[i];
+        try {
+          if (item.cur?.exists && item.cur.sha256 && fs.existsSync(casBlobPath(root, item.cur.sha256))) {
+            restoreFileFromCasSync(root, item.cur.sha256, item.abs);
+          } else if (!item.cur?.exists && fs.existsSync(item.abs)) {
+            fs.rmSync(item.abs, { force: true });
+          }
+        } catch {}
+      }
+      for (let i = appliedTrashIds.length - 1; i >= 0; i--) {
+        try { restoreTrashSync(root, appliedTrashIds[i]); } catch {}
+      }
+      return { ok: false, error: `Full workspace undo aborted and rolled back: ${err.message}` };
+    }
+
     const undoTurnId = `undo-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`;
     records[targetIdx].undoneAt = new Date().toISOString();
     records[targetIdx].undoneByTurnId = undoTurnId;
@@ -1257,46 +1673,82 @@ async function undoWorkspaceTurnLocked(root, {
     };
   }
 
+  // Preflight: validate EVERY required pre-turn CAS blob and jailed path before touching disk
+  const targetPreState = resolveRecordPreStateSync(root, target) || {};
+  const plannedSafeOps = [];
+  for (const rel of candidateFiles) {
+    if (isProtectedInternalRel(rel)) continue;
+    const wantPre = targetPreState[rel] || { exists: false, sha256: '', size: 0 };
+    const abs = resolveJailedTimeMachinePathSync(root, rel);
+    if (wantPre.exists && wantPre.sha256) {
+      const casFile = casBlobPath(root, wantPre.sha256);
+      if (String(wantPre.sha256).startsWith('stat:') || !fs.existsSync(casFile)) {
+        return { ok: false, error: `Cannot restore ${rel}: pre-turn CAS blob ${String(wantPre.sha256).slice(0, 12)} missing.` };
+      }
+      plannedSafeOps.push({ rel, abs, wantPre, op: 'restore' });
+    } else if (fs.existsSync(abs)) {
+      plannedSafeOps.push({ rel, abs, wantPre, op: 'trash' });
+    }
+  }
+
   const restored = [];
   const trashed = [];
   const preUndoState = Object.create(null);
   const postUndoState = Object.create(null);
+  const appliedSafeOps = [];
+  const appliedSafeTrashIds = [];
 
-  for (const rel of candidateFiles) {
-    if (isProtectedInternalRel(rel)) continue;
-    const wantPre = target.preState?.[rel] || { exists: false, sha256: '', size: 0 };
-    const abs = resolveJailedTimeMachinePathSync(root, rel);
-    if (fs.existsSync(abs)) {
+  try {
+    for (const item of plannedSafeOps) {
+      const { rel, abs, wantPre, op } = item;
+      if (fs.existsSync(abs)) {
+        try {
+          const st = fs.statSync(abs);
+          if (st.isFile()) {
+            const cas = storeFileInCasSync(root, abs, '', st);
+            preUndoState[rel] = { exists: true, sha256: cas?.sha256 || '', size: st.size };
+          }
+        } catch {}
+      } else {
+        preUndoState[rel] = { exists: false, sha256: '', size: 0 };
+      }
+
+      if (op === 'restore') {
+        restoreFileFromCasSync(root, wantPre.sha256, abs);
+        postUndoState[rel] = wantPre;
+        restored.push(rel);
+        appliedSafeOps.push(item);
+      } else {
+        const tm = softTrashFilesSync(root, [rel], {
+          turnId: target.turnId,
+          conversationId: conversationId || target.conversationId,
+          account: account || target.account,
+          actor: 'user-undo',
+          reason: `undo_created_file_${target.turnId}`
+        });
+        if (tm?.trashId) appliedSafeTrashIds.push(tm.trashId);
+        postUndoState[rel] = { exists: false, sha256: '', size: 0 };
+        trashed.push(rel);
+        appliedSafeOps.push(item);
+      }
+    }
+  } catch (err) {
+    // Transactional rollback: revert every applied file restore or trash before returning failure
+    for (let i = appliedSafeOps.length - 1; i >= 0; i--) {
+      const item = appliedSafeOps[i];
+      const curPre = preUndoState[item.rel];
       try {
-        const st = fs.statSync(abs);
-        if (st.isFile()) {
-          const cas = storeFileInCasSync(root, abs, '', st);
-          preUndoState[rel] = { exists: true, sha256: cas?.sha256 || '', size: st.size };
+        if (curPre?.exists && curPre.sha256 && fs.existsSync(casBlobPath(root, curPre.sha256))) {
+          restoreFileFromCasSync(root, curPre.sha256, item.abs);
+        } else if (!curPre?.exists && fs.existsSync(item.abs)) {
+          fs.rmSync(item.abs, { force: true });
         }
       } catch {}
-    } else {
-      preUndoState[rel] = { exists: false, sha256: '', size: 0 };
     }
-
-    if (wantPre.exists && wantPre.sha256) {
-      const casFile = casBlobPath(root, wantPre.sha256);
-      if (!fs.existsSync(casFile)) {
-        return { ok: false, error: `Cannot restore ${rel}: pre-turn CAS blob ${wantPre.sha256.slice(0, 12)} missing.` };
-      }
-      restoreFileFromCasSync(root, wantPre.sha256, abs);
-      postUndoState[rel] = wantPre;
-      restored.push(rel);
-    } else if (fs.existsSync(abs)) {
-      softTrashFilesSync(root, [rel], {
-        turnId: target.turnId,
-        conversationId: conversationId || target.conversationId,
-        account: account || target.account,
-        actor: 'user-undo',
-        reason: `undo_created_file_${target.turnId}`
-      });
-      postUndoState[rel] = { exists: false, sha256: '', size: 0 };
-      trashed.push(rel);
+    for (let i = appliedSafeTrashIds.length - 1; i >= 0; i--) {
+      try { restoreTrashSync(root, appliedSafeTrashIds[i]); } catch {}
     }
+    return { ok: false, error: `Conversation-safe undo aborted and rolled back: ${err.message}` };
   }
 
   const undoTurnId = `undo-${Date.now().toString(36)}-${randomUUID().slice(0, 5)}`;

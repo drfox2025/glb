@@ -1,4 +1,4 @@
-# Gemini Local Bridge (GLB v0.0.2) — Zero-Prerequisite Windows 1-Liner Bootstrap
+# Gemini Local Bridge (GLB v0.0.3) — Zero-Prerequisite Windows 1-Liner Bootstrap
 # Usage:
 #   powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/drfox2025/glb/main/scripts/bootstrap.ps1 | iex"
 
@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 $RepoUrl = if ($env:GLB_REPO_URL) { $env:GLB_REPO_URL } else { 'https://github.com/drfox2025/glb.git' }
 $InstallDir = if ($env:GLB_INSTALL_DIR) { $env:GLB_INSTALL_DIR } else { Join-Path $HOME 'GeminiLocalBridge' }
 
-Write-Host "[GLB v0.0.2] Bootstrapping Gemini Local Bridge into $InstallDir ..." -ForegroundColor Cyan
+Write-Host "[GLB v0.0.3] Bootstrapping Gemini Local Bridge into $InstallDir ..." -ForegroundColor Cyan
 
 function Test-CommandExists($Name) {
   return [bool](Get-Command $Name -ErrorAction SilentlyContinue)

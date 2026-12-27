@@ -6,12 +6,32 @@ import { randomUUID } from 'node:crypto';
 import { sdk } from '../infra/dependencies.mjs';
 import { jailedPath } from '../../bridge.mjs';
 import { redactor } from '../security/redact.mjs';
+import {
+  runRustInspectArtifact,
+  prewarmRustMediaGlbDaemon,
+  shutdownRustMediaGlbDaemon
+} from './rust-media-glb.mjs';
 export { isAllowedPerfTarget, compactResponseForDisk, measureHttpRequestPhases, runHttpLoadPerf } from '../infra/http-load-perf.mjs';
+export { prewarmRustMediaGlbDaemon, shutdownRustMediaGlbDaemon };
+
+const RUST_INSPECT_FORMATS = new Set(['png', 'jpg', 'jpeg', 'webp', 'glb']);
 
 export async function inspectArtifact({root,path:relative,minBytes=1}) {
   const filename=await jailedPath(root,relative),stat=await fs.stat(filename);
   if(!stat.isFile())throw Error('Artifact must be a regular file');
   const result={path:relative,format:path.extname(filename).slice(1).toLowerCase(),size:stat.size,ok:false,checks:{},diagnostics:[]};
+  if(RUST_INSPECT_FORMATS.has(result.format)){
+    const rustRes=await runRustInspectArtifact(filename,result.format,minBytes);
+    if(rustRes){
+      if(rustRes.ok){
+        result.checks=rustRes.checks||{};
+        result.ok=true;
+      }else{
+        result.diagnostics.push({severity:'error',message:rustRes.error||'Artifact inspection failed'});
+      }
+      return result;
+    }
+  }
   const ensure=(condition,message)=>{if(!condition)throw Error(message);};
   const handle=await fs.open(filename,'r');
   try{

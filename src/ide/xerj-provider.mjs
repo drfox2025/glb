@@ -6,6 +6,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { jailedPath } from '../../bridge.mjs';
 import { extractLocalFileOutline, localCodeSearch, readSymbol } from './ide-tools.mjs';
+import { probeLocalLoopbackHttpUrlViaRust } from './rust-code-index.mjs';
 
 const DEFAULT_EXE = './workspace\\xerj\\xerj-1.0.0-rc.98-x86_64-pc-windows-msvc\\xerj.exe';
 
@@ -83,46 +84,48 @@ export function createXerjProvider({
   }
 
   async function search(query, limit = 5) {
-    // The CLI has no workspace selector; use only jailed HTTP results.
+    // The CLI has no workspace selector; use only jailed HTTP results when endpoint is listening.
     try {
-      const esBody = {
-        size: Math.min(50,Math.max(1,Number(limit)||5)),
-        query: {
-          bool: {
-            should: [
-              { multi_match: { query, fields: ["body", "defs", "title"], type: "most_fields" } },
-              { match_phrase: { defs: { query, boost: 4 } } }
-            ]
+      if ((await probeLocalLoopbackHttpUrlViaRust(url)) !== false) {
+        const esBody = {
+          size: Math.min(50,Math.max(1,Number(limit)||5)),
+          query: {
+            bool: {
+              should: [
+                { multi_match: { query, fields: ["body", "defs", "title"], type: "most_fields" } },
+                { match_phrase: { defs: { query, boost: 4 } } }
+              ]
+            }
+          },
+          _source: ["ax_path", "title", "defs"],
+          fields: ["_passage"]
+        };
+
+        const res = await fetch(await searchUrl(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(esBody),
+          signal: AbortSignal.timeout(3000)
+        });
+
+        if (res.ok) {
+          const data = await res.json();
+          const hits = data.hits?.hits || [];
+          const passages = [];
+          for (const h of hits) {
+            let scopedPath;
+            try { scopedPath = await scopedHit(h); } catch { continue; }
+            if (!scopedPath) continue;
+            const p = h.fields?._passage?.[0] || h._source?.defs || '';
+            passages.push({
+              path: scopedPath,
+              score: h._score,
+              text: typeof p === 'string' ? p : p.text || JSON.stringify(p)
+            });
           }
-        },
-        _source: ["ax_path", "title", "defs"],
-        fields: ["_passage"]
-      };
-
-      const res = await fetch(await searchUrl(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(esBody),
-        signal: AbortSignal.timeout(3000)
-      });
-
-      if (res.ok) {
-        const data = await res.json();
-        const hits = data.hits?.hits || [];
-        const passages = [];
-        for (const h of hits) {
-          let scopedPath;
-          try { scopedPath = await scopedHit(h); } catch { continue; }
-          if (!scopedPath) continue;
-          const p = h.fields?._passage?.[0] || h._source?.defs || '';
-          passages.push({
-            path: scopedPath,
-            score: h._score,
-            text: typeof p === 'string' ? p : p.text || JSON.stringify(p)
-          });
+          if (passages.length > 0) return formatPassages(passages);
+          if (root) void autoindexWorkspace(root, { exePath, url });
         }
-        if (passages.length > 0) return formatPassages(passages);
-        if (root) void autoindexWorkspace(root, { exePath, url });
       }
     } catch {}
 
@@ -142,33 +145,35 @@ export function createXerjProvider({
   async function def(symbol) {
     // Unscoped CLI output is unsafe; share search's workspace-scoped HTTP index.
 
-    // 1. Try HTTP lookup in defs field
+    // 1. Try HTTP lookup in defs field when endpoint is listening
     try {
-      const res = await fetch(await searchUrl(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          size: 5,
-          query: { bool: { should: [{ term: { name: symbol } }, { match_phrase: { defs: symbol } }], minimum_should_match: 1 } },
-          _source: ["ax_path", "defs", "code", "name", "line", "kind"]
-        }),
-        signal: AbortSignal.timeout(3000)
-      });
-      if (res.ok) {
-        const data = await res.json();
-        const hits = data.hits?.hits || [];
-        if (hits.length > 0) {
-          const valid = [];
-          for (const h of hits) {
-            let rel;
-            try { rel = await scopedHit(h); } catch { continue; }
-            if (!rel) continue;
-            const source = h._source;
-            const definition = source.code || source.defs;
-            if (typeof definition !== 'string' || !definition) continue;
-            valid.push(`─── ${rel}${Number.isInteger(source.line) && source.line > 0 ? ':' + source.line : ''}\n${definition}`);
+      if ((await probeLocalLoopbackHttpUrlViaRust(url)) !== false) {
+        const res = await fetch(await searchUrl(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            size: 5,
+            query: { bool: { should: [{ term: { name: symbol } }, { match_phrase: { defs: symbol } }], minimum_should_match: 1 } },
+            _source: ["ax_path", "defs", "code", "name", "line", "kind"]
+          }),
+          signal: AbortSignal.timeout(3000)
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const hits = data.hits?.hits || [];
+          if (hits.length > 0) {
+            const valid = [];
+            for (const h of hits) {
+              let rel;
+              try { rel = await scopedHit(h); } catch { continue; }
+              if (!rel) continue;
+              const source = h._source;
+              const definition = source.code || source.defs;
+              if (typeof definition !== 'string' || !definition) continue;
+              valid.push(`─── ${rel}${Number.isInteger(source.line) && source.line > 0 ? ':' + source.line : ''}\n${definition}`);
+            }
+            if (valid.length > 0) return valid.join('\n\n');
           }
-          if (valid.length > 0) return valid.join('\n\n');
         }
       }
     } catch {}
@@ -195,22 +200,24 @@ export function createXerjProvider({
         if (!st || !st.isFile()) return `No outline indexed for "${filePath}".`;
         cleanPath = path.relative(await fs.promises.realpath(root), safe).replace(/\\/g, '/');
       }
-      const res = await fetch(await searchUrl(), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          size: 1,
-          query: { term: { ax_path: cleanPath } },
-          _source: ["ax_path", "defs"]
-        }),
-        signal: AbortSignal.timeout(3000)
-      });
-      if (res.ok) {
-        const data = await res.json();
-        for (const hit of data.hits?.hits ?? []) {
-          let rel;
-          try { rel = await scopedHit(hit); } catch { continue; }
-          if (rel === cleanPath && hit._source?.defs) return formatOutline(cleanPath, hit._source.defs);
+      if ((await probeLocalLoopbackHttpUrlViaRust(url)) !== false) {
+        const res = await fetch(await searchUrl(), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            size: 1,
+            query: { term: { ax_path: cleanPath } },
+            _source: ["ax_path", "defs"]
+          }),
+          signal: AbortSignal.timeout(3000)
+        });
+        if (res.ok) {
+          const data = await res.json();
+          for (const hit of data.hits?.hits ?? []) {
+            let rel;
+            try { rel = await scopedHit(hit); } catch { continue; }
+            if (rel === cleanPath && hit._source?.defs) return formatOutline(cleanPath, hit._source.defs);
+          }
         }
       }
     } catch {}
@@ -241,10 +248,12 @@ export async function startXerjDaemon(dataDir = './workspace\\xerj\\data') {
   if (process.env.BRIDGE_DOCKER_DISABLED === '1' && process.env.PORT === '0') {
     return { spawned: false, ready: false, url };
   }
-  try {
-    const res = await fetch(url, { signal: AbortSignal.timeout(800) });
-    if (res.ok) return { spawned: false, ready: true, url };
-  } catch {}
+  if ((await probeLocalLoopbackHttpUrlViaRust(url)) !== false) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(800) });
+      if (res.ok) return { spawned: false, ready: true, url };
+    } catch {}
+  }
 
   const exe = findXerjExe();
   if (!fs.existsSync(exe)) {
