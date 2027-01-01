@@ -7,13 +7,28 @@ export function redactHttpUrlForLog(rawUrl) {
     .replace(/([?&](?:secret|token|key|sig|studioSig)=)[^&#]+/gi, '$1[redacted]');
 }
 
-export function createAuthRateLimiter({ maxFailures = 24, windowMs = 60000, now = Date.now } = {}) {
+const SCANNER_PROBE_RE = /^(?:\/\.env(?:\.[a-z0-9_-]+)?|\/\.git(?:\/|$)|\/\.svn(?:\/|$)|\/\.vscode(?:\/|$)|\/\.ds_store$|\/(?:wp-admin|wp-login|wp-content|wp-includes|xmlrpc\.php)|\/(?:phpinfo|info)\.php$|\/_profiler(?:\/|$)|\/actuator(?:\/|$)|\/server-status$|\/config\.json$|\/cgi-bin(?:\/|$)|\/\(x\([^)]*\)\)\/|\/media\/\.(?:env|git))/i;
+
+export function isScannerProbePath(rawUrl, method = 'GET') {
+  const cleanPath = String(rawUrl || '/').split('?')[0].trim();
+  if (!cleanPath || cleanPath === '/') {
+    return String(method || 'GET').toUpperCase() === 'POST';
+  }
+  return SCANNER_PROBE_RE.test(cleanPath);
+}
+
+export function createAuthRateLimiter({ maxFailures = 24, windowMs = 60000, banMs = 900000, maxEntries = 2048, now = Date.now } = {}) {
   const buckets = new Map();
 
   function prune(ts) {
     if (buckets.size <= 256) return;
     for (const [ip, rec] of buckets.entries()) {
-      if (ts - rec.windowStart >= windowMs) buckets.delete(ip);
+      const expiredWindow = ts - rec.windowStart >= windowMs;
+      const expiredBan = !rec.bannedUntil || ts >= rec.bannedUntil;
+      if (expiredWindow && expiredBan) buckets.delete(ip);
+    }
+    while (buckets.size > maxEntries) {
+      buckets.delete(buckets.keys().next().value);
     }
   }
 
@@ -26,6 +41,7 @@ export function createAuthRateLimiter({ maxFailures = 24, windowMs = 60000, now 
     const key = normalizeIp(ip);
     const rec = buckets.get(key);
     if (!rec) return false;
+    if (rec.bannedUntil && ts < rec.bannedUntil) return true;
     if (ts - rec.windowStart >= windowMs) {
       buckets.delete(key);
       return false;
@@ -33,16 +49,29 @@ export function createAuthRateLimiter({ maxFailures = 24, windowMs = 60000, now 
     return rec.count >= maxFailures;
   }
 
-  function recordFailure(ip) {
+  function retryAfterSec(ip) {
+    const ts = now();
+    const rec = buckets.get(normalizeIp(ip));
+    if (!rec) return Math.ceil(windowMs / 1000);
+    if (rec.bannedUntil && ts < rec.bannedUntil) return Math.max(1, Math.ceil((rec.bannedUntil - ts) / 1000));
+    return Math.max(1, Math.ceil((rec.windowStart + windowMs - ts) / 1000));
+  }
+
+  function recordFailure(ip, weight = 1) {
     const ts = now();
     prune(ts);
     const key = normalizeIp(ip);
+    const step = Math.max(1, Number(weight) || 1);
     const rec = buckets.get(key);
-    if (!rec || ts - rec.windowStart >= windowMs) {
-      buckets.set(key, { count: 1, windowStart: ts });
-      return 1;
+    if (!rec || (ts - rec.windowStart >= windowMs && (!rec.bannedUntil || ts >= rec.bannedUntil))) {
+      const next = { count: step, windowStart: ts, bannedUntil: step >= maxFailures ? ts + banMs : 0 };
+      buckets.set(key, next);
+      return next.count;
     }
-    rec.count += 1;
+    rec.count += step;
+    if (rec.count >= maxFailures && (!rec.bannedUntil || ts >= rec.bannedUntil)) {
+      rec.bannedUntil = ts + banMs;
+    }
     return rec.count;
   }
 
@@ -50,7 +79,7 @@ export function createAuthRateLimiter({ maxFailures = 24, windowMs = 60000, now 
     buckets.delete(normalizeIp(ip));
   }
 
-  return { isBlocked, recordFailure, recordSuccess };
+  return { isBlocked, retryAfterSec, recordFailure, recordSuccess };
 }
 
 function hmacHex32(secret, payload) {

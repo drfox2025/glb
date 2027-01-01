@@ -31,7 +31,7 @@ import { buildTaskPack } from './src/memory/task-pack.mjs';
 import { registerWatchdog, listWatchdogs, removeWatchdog, runWatchdogTick, pushPhoneAlert, getWatchdogEvents, resumeWatchdog } from './src/mesh/watchdog.mjs';
 import { createLongTaskScheduler } from './src/mesh/long-task-scheduler.mjs';
 import { attachLiveJobTelemetry, recordLiveJobOutput, writeContinuationBrief } from './src/mesh/long-task-continuity.mjs';
-import { redactHttpUrlForLog, createAuthRateLimiter, verifyStudioAnnotateSig, isSameHostHttpsOrigin, applyHardenedSecurityHeaders, assertHostExecPolicy } from './src/security/http-guard.mjs';
+import { redactHttpUrlForLog, createAuthRateLimiter, isScannerProbePath, verifyStudioAnnotateSig, isSameHostHttpsOrigin, applyHardenedSecurityHeaders, assertHostExecPolicy } from './src/security/http-guard.mjs';
 import { isProtectedJevWriteTarget, assertNoJevTamperInExec, isEphemeralTestRoot, classifyWorkspaceTarget, verifyJevChain, enforceWorkspaceJevGate, attestSmartDocsDeliverable, DEFAULT_NOTARY_URL, getTrustedVaultDir } from './jev-gate.mjs';
 import { canParallelizeBatchSearches, selectSessionPeerProgress, runParallelExecChain, slimCloudFastBatchSchema, resolveMissingPathHint } from './src/bridge/batch-speedups.mjs';
 import { recordSessionVisualDeliverables, recordSessionVisualEval, recordSessionVisualRead, evaluateSessionVisualGate } from './src/eval/visual-gate.mjs';
@@ -3993,7 +3993,7 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     extractPromptVariables,getTaskPlan:()=>bridge.getTaskPlan(),getMemory,
     workspaceStatus,getEconomizer,getTools,getFixLedgerStats,searchFixLedger,collectMeshTelemetry
   });
-  const authRateLimiter=createAuthRateLimiter({maxFailures:Number(process.env.BRIDGE_MAX_AUTH_FAILURES_PER_MIN||24),windowMs:60000,now});
+  const authRateLimiter=createAuthRateLimiter({maxFailures:Number(process.env.BRIDGE_MAX_AUTH_FAILURES_PER_MIN||12),windowMs:60000,banMs:Number(process.env.BRIDGE_RATE_LIMIT_BAN_MS||900000),now});
   const server=http.createServer(async(req,res)=>{
     const reqRemote=String(req.socket?.remoteAddress||'');
     const clientIp=String(req.headers['cf-connecting-ip']||req.headers['x-forwarded-for']||reqRemote).split(',')[0].trim()||reqRemote;
@@ -4003,6 +4003,24 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
     const rawReqUrl=String(req.url||'/');
     const isSameOriginFrameOk=rawReqUrl.startsWith('/media/')||rawReqUrl.startsWith('/studio-view')||rawReqUrl.startsWith('/mobile-gallery');
     applyHardenedSecurityHeaders(res,{allowSameOriginFrame:isSameOriginFrameOk});
+    if(!isLoopbackReq||isProxiedReq){
+      if(authRateLimiter.isBlocked(clientIp)){
+        const retrySec=authRateLimiter.retryAfterSec(clientIp);
+        res.writeHead(429,{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':String(retrySec)}).end(JSON.stringify({error:`Too many failed or scanner requests; retry in ${retrySec} seconds`}));
+        return;
+      }
+      if(isScannerProbePath(rawReqUrl,req.method)){
+        const count=authRateLimiter.recordFailure(clientIp,4);
+        if(count>=Number(process.env.BRIDGE_MAX_AUTH_FAILURES_PER_MIN||12)){
+          const retrySec=authRateLimiter.retryAfterSec(clientIp);
+          console.log(`[BRIDGE_SEC] Banned scanner/probe IP=${clientIp} after path=${redactHttpUrlForLog(rawReqUrl)} (${retrySec}s)`);
+          res.writeHead(429,{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':String(retrySec)}).end(JSON.stringify({error:'Rate limited'}));
+          return;
+        }
+        res.writeHead(404,{'Cache-Control':'no-store'}).end();
+        return;
+      }
+    }
     const isRootHealthLog=(req.method==='GET'||req.method==='HEAD')&&(rawReqUrl==='/'||rawReqUrl.startsWith('/?')||rawReqUrl==='/health'||rawReqUrl.startsWith('/health?'));
     const silenceHealthLog=isLoopbackReq&&isRootHealthLog&&!req.headers.origin&&(!isProxiedReq||/^node\b/i.test(reqUa));
     const reqStartedAt=Date.now();
@@ -4015,15 +4033,9 @@ export async function createBridge({root,secret,approval=nativeApproval,approval
         console.log(`[BRIDGE_RES] ${req.method} ${redactHttpUrlForLog(req.url)} status=${res.statusCode} dur=${dur}ms`);
       }
     });
-    if(!isLoopbackReq||isProxiedReq){
-      if(authRateLimiter.isBlocked(clientIp)){
-        res.writeHead(429,{'Content-Type':'application/json','Cache-Control':'no-store','Retry-After':'60'}).end(JSON.stringify({error:'Too many failed authentication attempts; retry in 60 seconds'}));
-        return;
-      }
-    }
     const rawReqOrigin=req.headers.origin||'';
     const isSameTunnelStudioPost=rawReqUrl.startsWith('/autopilot/annotate')&&isSameHostHttpsOrigin(rawReqOrigin,req.headers['x-forwarded-host']||req.headers.host);
-    const isTrustedCorsOrigin=!rawReqOrigin||rawReqOrigin==='https://gemini.google.com'||rawReqOrigin.startsWith('chrome-extension://')||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(rawReqOrigin)||(getConfiguredOrigin()&&rawReqOrigin===getConfiguredOrigin())||isSameTunnelStudioPost;
+    const isTrustedCorsOrigin=!rawReqOrigin||rawReqOrigin==='https://gemini.google.com'||/^(?:chrome|moz)-extension:\/\//i.test(rawReqOrigin)||/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(rawReqOrigin)||(getConfiguredOrigin()&&rawReqOrigin===getConfiguredOrigin())||isSameTunnelStudioPost;
     res.setHeader('Access-Control-Allow-Origin', !rawReqOrigin ? '*' : (isTrustedCorsOrigin ? rawReqOrigin : 'null'));
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'POST, GET, OPTIONS, HEAD, DELETE');

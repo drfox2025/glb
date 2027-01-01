@@ -214,3 +214,40 @@ test('BugHunt #5, #6 & #9: Simultaneous first-turn writes never cross-contaminat
   const ledger = readTurnLedgerSync(wsRoot);
   assert.ok(ledger.some((r) => r.conversationId === 'chat_u1' && r.touchedFiles?.includes('c.txt')));
 });
+
+test('Bug 5: Edge scanner probe classifier & weighted 429 ban rate limiter', async () => {
+  const { isScannerProbePath, createAuthRateLimiter } = await import('../src/security/http-guard.mjs');
+  for (const [method, url] of [
+    ['GET', '/.env'],
+    ['GET', '/.env.production'],
+    ['GET', '/.git/config'],
+    ['GET', '/phpinfo.php'],
+    ['GET', '/media/.env'],
+    ['GET', '/(X(A))/a:test'],
+    ['POST', '/'],
+  ]) {
+    assert.equal(isScannerProbePath(url, method), true, `Expected scanner probe: ${method} ${url}`);
+  }
+  for (const [method, url] of [
+    ['GET', '/'],
+    ['GET', '/health'],
+    ['POST', '/mcp/secret123'],
+    ['GET', '/media/renders/hero.png'],
+    ['GET', '/.well-known/oauth-protected-resource'],
+  ]) {
+    assert.equal(isScannerProbePath(url, method), false, `Expected benign path: ${method} ${url}`);
+  }
+
+  let clock = 1000000;
+  const lim = createAuthRateLimiter({ maxFailures: 12, windowMs: 60000, banMs: 900000, now: () => clock });
+  assert.equal(lim.isBlocked('198.51.100.7'), false);
+  lim.recordFailure('198.51.100.7', 4);
+  lim.recordFailure('198.51.100.7', 4);
+  assert.equal(lim.isBlocked('198.51.100.7'), false);
+  lim.recordFailure('198.51.100.7', 4);
+  assert.equal(lim.isBlocked('198.51.100.7'), true);
+  assert.ok(lim.retryAfterSec('198.51.100.7') >= 899);
+  clock += 901000;
+  assert.equal(lim.isBlocked('198.51.100.7'), false);
+});
+
